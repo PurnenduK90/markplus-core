@@ -10,7 +10,9 @@ This document outlines the current state of `markplus-core`, identifies areas fo
 
 ### Custom YAML Parser Expansion (`yaml.rs`)
 - **Current State**: `yaml.rs` is a minimal, pure-Rust implementation designed to avoid heavyweight dependencies (`serde_yml`) and keep Wasm sizes small. It handles basic block lists and maps.
-- **Goal**: Expand support for YAML 1.2 features, particularly multi-line strings (`|` and `>`), anchors/aliases, and inline flow mappings. Alternatively, introduce a Cargo feature flag (`full-yaml`) to optionally drop in `serde_yml` for native use-cases where binary size is less critical.
+- **Goal**: 
+  - Expand support for YAML 1.2 features, particularly multi-line strings (`|` and `>`), anchors/aliases, and inline flow mappings. Alternatively, introduce a Cargo feature flag (`full-yaml`) to optionally drop in `serde_yml` for native use-cases where binary size is less critical.
+  - Expose a `read_yaml_data_as_ast` interface to natively convert YAML data into Markdown Table and Definition List AST nodes (similar to how JSON data is handled).
 
 ### Extensibility & Plugin Architecture
 - **Current State**: Extensions like Math (`$`), Directives (`:::`), and Widgets (`:[]`) are handled via hardcoded regex passes or prepasses (`event_filter::directive_prepass`).
