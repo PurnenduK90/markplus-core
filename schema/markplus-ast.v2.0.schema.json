@@ -107,14 +107,19 @@
     },
 
     "DefBodyNode": {
-      "description": "A definition list definition body.",
+      "description": "A definition list definition body. Contains inline nodes in tight lists or block nodes in loose lists.",
       "type": "object",
       "properties": {
         "t": { "const": "_def_body" },
         "range": { "$ref": "#/$defs/Range" },
         "children": {
           "type": "array",
-          "items": { "$ref": "#/$defs/InlineNode" }
+          "items": {
+            "anyOf": [
+              { "$ref": "#/$defs/BlockNode" },
+              { "$ref": "#/$defs/InlineNode" }
+            ]
+          }
         }
       },
       "required": ["t", "children"],
@@ -237,7 +242,7 @@
         "children": {
           "type": "array",
           "items": {
-            "oneOf": [
+            "anyOf": [
               { "$ref": "#/$defs/BlockNode" },
               { "$ref": "#/$defs/InlineNode" }
             ]

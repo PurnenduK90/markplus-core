@@ -14,21 +14,22 @@
 
 //! Parser configuration and pulldown-cmark option flags.
 //!
-//! [`FrontmatterMode`] controls whether the parser intercepts YAML `---` blocks.
-//! [`parser_options`] assembles the full [`pulldown_cmark::Options`] set used by
-//! every parse pass in this crate.
+//! [`parser_options`] assembles the [`pulldown_cmark::Options`] set used by
+//! every parse pass in this crate. Heading attributes are parsed by MarkPlus's
+//! unified `{ #id .class key=val }` attribute parser rather than
+//! `pulldown-cmark`'s whitespace-split heading attribute extension.
 
 use pulldown_cmark::Options;
 
 /// Build the pulldown-cmark option set.
-/// All stable extensions enabled; YAML frontmatter is handled by a pre-pass.
-pub fn parser_options() -> Options {
+/// All stable extensions enabled; YAML frontmatter and heading attributes are
+/// handled by MarkPlus pre/post passes so attribute syntax is unified.
+pub(crate) fn parser_options() -> Options {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_FOOTNOTES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
-    opts.insert(Options::ENABLE_HEADING_ATTRIBUTES);
     opts.insert(Options::ENABLE_MATH);
     opts.insert(Options::ENABLE_GFM);
     opts.insert(Options::ENABLE_DEFINITION_LIST);

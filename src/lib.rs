@@ -26,7 +26,7 @@
 //!
 //! ```text
 //! {
-//!   "schema": 1,
+//!   "schema": { "major": 2, "minor": 0 },
 //!   "meta": { "title": "...", "tags": ["..."] },
 //!   "ast": [
 //!     { "t": "heading", "level": 1, "children": [{ "t": "text", "text": "Hi" }] },
@@ -35,23 +35,27 @@
 //! }
 //! ```
 
-pub mod ast;
+pub(crate) mod ast;
 #[cfg(not(target_arch = "wasm32"))]
 /// Source code parsing logic converting code strings into fenced AST nodes.
 pub mod code;
-pub mod config;
+pub(crate) mod config;
 #[cfg(not(target_arch = "wasm32"))]
 /// CSV parsing logic converting flat csv lines into table AST nodes.
 pub mod csv;
-pub mod event_filter;
+/// Non-fatal parser diagnostics and combined [`ParseOutput`].
+pub mod diagnostics;
+pub(crate) mod event_filter;
 pub mod json;
 #[cfg(not(target_arch = "wasm32"))]
 /// Mermaid logic converting .mmd definitions to SVG renderable fenced nodes.
 pub mod mermaid;
-pub mod yaml;
+pub(crate) mod yaml;
 
 use json::SiteAsset;
 use serde_json::Value;
+
+pub use diagnostics::{Diagnostic, DiagnosticSeverity, ParseOutput};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use json::{read_and_validate_asset, read_asset_json, validate_asset_json_str};
@@ -105,14 +109,50 @@ impl std::error::Error for CompileError {}
 /// let asset = parse_document(raw_md)?;
 /// std::fs::write("dist/note.json", asset.to_json().unwrap())?;
 /// ```
-pub fn parse_document(raw_md: &str) -> Result<SiteAsset, CompileError> {
-    let (body, frontmatter_str) = event_filter::frontmatter_prepass(raw_md);
-    let (masked, directives) = event_filter::directive_prepass(&body);
+pub fn parse_document_with_diagnostics(raw_md: &str) -> Result<ParseOutput, CompileError> {
+    let (body, frontmatter_str, had_bom) = event_filter::frontmatter_prepass(raw_md);
+    let mut diagnostics = Vec::new();
+    if had_bom {
+        diagnostics.push(Diagnostic::warning(
+            "frontmatter.bom_stripped",
+            "stripped leading UTF-8 BOM (U+FEFF) from document",
+            None,
+        ));
+    }
+    let (masked, directives) = event_filter::directive_prepass(body, &mut diagnostics);
     let events = event_filter::parse(&masked);
-    let rich = event_filter::transform_events(events);
-    let ast = ast::build_ast(rich, directives);
+    let rich = event_filter::transform_events(&masked, events, &mut diagnostics, None);
+    let ast = ast::build_ast(rich, directives, &mut diagnostics);
     let meta = crate::yaml::parse_yaml_frontmatter(frontmatter_str.as_deref())?;
-    Ok(SiteAsset::new(meta, ast))
+    Ok(ParseOutput {
+        asset: SiteAsset::new(meta, ast),
+        diagnostics,
+    })
+}
+
+/// Parse a raw `.md` source (may contain YAML frontmatter) into a
+/// [`SiteAsset`] containing parsed metadata and the full MarkPlus AST.
+///
+/// Intended for:
+/// - native deploy pass  → write `note.json`
+/// - Tauri editor preview → render from AST
+///
+/// ```ignore
+/// let asset = parse_document(raw_md)?;
+/// std::fs::write("dist/note.json", asset.to_json().unwrap())?;
+/// ```
+pub fn parse_document(raw_md: &str) -> Result<SiteAsset, CompileError> {
+    parse_document_with_diagnostics(raw_md).map(|out| out.asset)
+}
+
+/// Parse a pre-stripped Markdown body (no frontmatter) into an AST array plus diagnostics.
+pub fn parse_body_with_diagnostics(body: &str) -> (Vec<Value>, Vec<Diagnostic>) {
+    let mut diagnostics = Vec::new();
+    let (masked, directives) = event_filter::directive_prepass(body, &mut diagnostics);
+    let events = event_filter::parse(&masked);
+    let rich = event_filter::transform_events(&masked, events, &mut diagnostics, None);
+    let ast = ast::build_ast(rich, directives, &mut diagnostics);
+    (ast, diagnostics)
 }
 
 /// Parse a pre-stripped Markdown body (no frontmatter) into an AST array.
@@ -120,43 +160,12 @@ pub fn parse_document(raw_md: &str) -> Result<SiteAsset, CompileError> {
 /// Use this when the caller already has the body string (e.g. from
 /// `SiteAsset.body` or any plain Markdown source without frontmatter).
 pub fn parse_body(body: &str) -> Vec<Value> {
-    let (masked, directives) = event_filter::directive_prepass(body);
-    let events = event_filter::parse(&masked);
-    let rich = event_filter::transform_events(events);
-    ast::build_ast(rich, directives)
+    parse_body_with_diagnostics(body).0
 }
 
-/// Return the Markdown body with a leading YAML frontmatter block removed.
+/// Return the Markdown body with an optional leading UTF-8 BOM and YAML frontmatter block removed.
 pub fn strip_frontmatter(raw: &str) -> &str {
-    let (_body, _) = event_filter::frontmatter_prepass(raw);
-    // Since frontmatter_prepass returns an owned String if it strips it,
-    // we have to adjust it. Wait, `frontmatter_prepass` returns `(String, Option<String>)`.
-    // It is better to return the slice if possible.
-    // We can just rely on the existing logic for `strip_frontmatter` if needed,
-    // or just re-implement it as slice-based.
-    // I will keep the original implementation here to avoid borrow checker issues with &str.
-    let Some(mut offset) = raw
-        .strip_prefix("---\n")
-        .map(|suffix| raw.len() - suffix.len())
-        .or_else(|| {
-            raw.strip_prefix("---\r\n")
-                .map(|suffix| raw.len() - suffix.len())
-        })
-    else {
-        return raw;
-    };
-
-    while offset < raw.len() {
-        let remaining = &raw[offset..];
-        let line_len = remaining.find('\n').map_or(remaining.len(), |idx| idx + 1);
-        let line = remaining[..line_len].trim_end_matches(['\r', '\n']);
-        if line == "---" || line == "..." {
-            return &raw[offset + line_len..];
-        }
-        offset += line_len;
-    }
-
-    raw
+    event_filter::frontmatter_prepass(raw).0
 }
 
 // ---------------------------------------------------------------------------
@@ -175,8 +184,9 @@ pub fn get_ast(body: String) -> String {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn get_frontmatter(raw_md: String) -> String {
-    let (_, raw_yaml) = event_filter::frontmatter_prepass(&raw_md);
-    raw_yaml.unwrap_or_default()
+    event_filter::frontmatter_prepass(&raw_md)
+        .1
+        .unwrap_or_default()
 }
 
 /// Returns the full SiteAsset JSON: { schema, meta, ast }
@@ -184,14 +194,7 @@ pub fn get_frontmatter(raw_md: String) -> String {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn get_document_json(raw_md: String) -> Result<String, String> {
-    let (body, frontmatter_str) = event_filter::frontmatter_prepass(&raw_md);
-    let (masked, directives) = event_filter::directive_prepass(&body);
-    let events = event_filter::parse(&masked);
-    let rich = event_filter::transform_events(events);
-    let ast = ast::build_ast(rich, directives);
-    let meta = crate::yaml::parse_yaml_frontmatter(frontmatter_str.as_deref())
-        .map_err(|e| e.to_string())?;
-    let asset = SiteAsset::new(meta, ast);
+    let asset = parse_document(&raw_md).map_err(|e| e.to_string())?;
     asset.to_json().map_err(|e| e.to_string())
 }
 
@@ -241,6 +244,148 @@ $$
         children(node).iter().find(|child| child["t"] == t).unwrap()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn v2_validator() -> &'static jsonschema::Validator {
+        static VALIDATOR: std::sync::OnceLock<jsonschema::Validator> = std::sync::OnceLock::new();
+        VALIDATOR.get_or_init(|| {
+            let schema_val: Value =
+                serde_json::from_str(include_str!("../schema/markplus-ast.v2.0.schema.json"))
+                    .expect("embedded v2.0 schema must be valid JSON");
+            jsonschema::validator_for(&schema_val).expect("embedded v2.0 schema must compile")
+        })
+    }
+
+    fn assert_ranges_in_bounds(body: &str, value: &Value) {
+        match value {
+            Value::Array(arr) => {
+                for item in arr {
+                    assert_ranges_in_bounds(body, item);
+                }
+            }
+            Value::Object(obj) => {
+                if let Some(range) = obj.get("range") {
+                    let arr = range.as_array().expect("range must be array");
+                    assert_eq!(arr.len(), 2, "range must have 2 elements");
+                    let start = arr[0].as_u64().expect("range start u64") as usize;
+                    let end = arr[1].as_u64().expect("range end u64") as usize;
+                    assert!(
+                        start <= end && end <= body.len(),
+                        "range [{start}, {end}] out of bounds for len {} in node {value}",
+                        body.len()
+                    );
+                    assert!(
+                        body.is_char_boundary(start),
+                        "range start {start} not a UTF-8 char boundary in node {value}"
+                    );
+                    assert!(
+                        body.is_char_boundary(end),
+                        "range end {end} not a UTF-8 char boundary in node {value}"
+                    );
+                }
+                for val in obj.values() {
+                    if val.is_array() || val.is_object() {
+                        assert_ranges_in_bounds(body, val);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_diagnostics_in_bounds(body: &str, diags: &[Diagnostic]) {
+        for d in diags {
+            if let Some([start, end]) = d.range {
+                assert!(
+                    start <= end && end <= body.len(),
+                    "diagnostic range [{start}, {end}] out of bounds for len {} ({d:?})",
+                    body.len()
+                );
+                assert!(
+                    body.is_char_boundary(start) && body.is_char_boundary(end),
+                    "diagnostic range [{start}, {end}] not on UTF-8 char boundary ({d:?})"
+                );
+            }
+        }
+    }
+
+    fn node_range(v: &Value) -> Option<(u64, u64)> {
+        let r = v.get("range")?.as_array()?;
+        Some((r.first()?.as_u64()?, r.get(1)?.as_u64()?))
+    }
+
+    /// Structural range invariants: every child range lies inside its parent's range, and
+    /// sibling nodes appear in source order without overlapping (pseudo-nodes like `_cell`
+    /// and `_def_body` are exempt from the sibling-order rule).
+    fn assert_range_structure(val: &Value, parent: Option<(u64, u64)>, root: &Value) {
+        match val {
+            Value::Array(items) => {
+                let mut prev_end = 0u64;
+                for item in items {
+                    if let Some((start, end)) = node_range(item) {
+                        let pseudo = item["t"].as_str().is_some_and(|t| t.starts_with('_'));
+                        assert!(
+                            pseudo || start >= prev_end,
+                            "sibling {} [{start},{end}] overlaps previous sibling ending at {prev_end}\nAST: {root}",
+                            item["t"]
+                        );
+                        prev_end = prev_end.max(end);
+                    }
+                    assert_range_structure(item, parent, root);
+                }
+            }
+            Value::Object(obj) => {
+                let own = node_range(val);
+                if let (Some((ps, pe)), Some((s, e))) = (parent, own) {
+                    assert!(
+                        s >= ps && e <= pe,
+                        "{} [{s},{e}] lies outside parent [{ps},{pe}]\nAST: {root}",
+                        val["t"]
+                    );
+                }
+                for (key, child) in obj {
+                    if key != "range" && (child.is_array() || child.is_object()) {
+                        assert_range_structure(child, own.or(parent), root);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_valid_v2_and_ranges(body: &str, ast: &[Value], diags: &[Diagnostic]) {
+        assert_ranges_in_bounds(body, &Value::Array(ast.to_vec()));
+        let root = Value::Array(ast.to_vec());
+        assert_range_structure(&root, None, &root);
+        assert_diagnostics_in_bounds(body, diags);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let asset = SiteAsset::new(None, ast.to_vec());
+            let json_val = serde_json::to_value(&asset).unwrap();
+            let errors: Vec<String> = v2_validator()
+                .iter_errors(&json_val)
+                .map(|e| format!("{e} at {}", e.instance_path()))
+                .collect();
+            assert!(
+                errors.is_empty(),
+                "AST failed v2.0 schema validation:\n{}\nAST: {}",
+                errors.join("\n"),
+                serde_json::to_string_pretty(&json_val).unwrap()
+            );
+        }
+    }
+
+    fn parse_checked(body: &str) -> Vec<Value> {
+        let (ast, diags) = parse_body_with_diagnostics(body);
+        assert_valid_v2_and_ranges(body, &ast, &diags);
+        ast
+    }
+
+    fn parse_checked_with_diags(body: &str) -> (Vec<Value>, Vec<Diagnostic>) {
+        let (ast, diags) = parse_body_with_diagnostics(body);
+        assert_valid_v2_and_ranges(body, &ast, &diags);
+        (ast, diags)
+    }
+
     #[test]
     fn parse_document_extracts_meta() {
         let asset = parse_document(FULL_DOC).unwrap();
@@ -275,18 +420,18 @@ $$
 
     #[test]
     fn fenced_block_with_attrs() {
-        let ast = parse_body("```python execute=true linenos\nprint('hi')\n```\n");
+        let ast = parse_checked("```python execute=true linenos\nprint('hi')\n```\n");
         let node = &ast[0];
         assert_eq!(node["t"], "fenced");
         assert_eq!(node["name"], "python");
-        assert_eq!(node["attrs"]["execute"], "true");
+        assert_eq!(node["attrs"]["execute"], true);
         assert_eq!(node["attrs"]["linenos"], true);
         assert_eq!(node["raw"], "print('hi')");
     }
 
     #[test]
     fn inline_math_node() {
-        let ast = parse_body("Inline: $E = mc^2$\n");
+        let ast = parse_checked("Inline: $E = mc^2$\n");
         let para = find_block(&ast, "paragraph");
         let math = find_child(para, "math_inline");
         assert!(math["src"].as_str().unwrap().contains("mc^2"));
@@ -294,24 +439,25 @@ $$
 
     #[test]
     fn display_math_node() {
-        let ast = parse_body("$$\n\\pi\n$$\n");
+        let ast = parse_checked("$$\n\\pi\n$$\n");
         let node = find_block(&ast, "math_block");
         assert!(node["src"].as_str().unwrap().contains("pi"));
     }
 
     #[test]
     fn inline_widget_node() {
-        let ast = parse_body("Some :[LO]{tooltip text=\"Local oscillator\"} text\n");
+        let ast = parse_checked("Some :[LO]{tooltip text=\"Local oscillator\"} text\n");
         let para = find_block(&ast, "paragraph");
         let widget = find_child(para, "widget");
         assert_eq!(widget["name"], "tooltip");
-        assert_eq!(widget["text"], "LO");
+        assert_eq!(widget["children"][0]["t"], "text");
+        assert_eq!(widget["children"][0]["text"], "LO");
         assert_eq!(widget["attrs"]["text"], "Local oscillator");
     }
 
     #[test]
     fn list_nested_structure() {
-        let ast = parse_body("- alpha\n- beta\n- gamma\n");
+        let ast = parse_checked("- alpha\n- beta\n- gamma\n");
         let list = find_block(&ast, "list");
         assert_eq!(list["ordered"], false);
         assert_eq!(list["items"].as_array().unwrap().len(), 3);
@@ -319,7 +465,7 @@ $$
 
     #[test]
     fn ordered_list() {
-        let ast = parse_body("1. first\n2. second\n");
+        let ast = parse_checked("1. first\n2. second\n");
         let list = find_block(&ast, "list");
         assert_eq!(list["ordered"], true);
         assert_eq!(list["start"], 1);
@@ -358,17 +504,17 @@ $$
 
     #[test]
     fn link_with_attrs() {
-        let ast = parse_body("[datasheet](./rf.pdf){tooltip=docs download=true}\n");
+        let ast = parse_checked("[datasheet](./rf.pdf){tooltip=docs download=true}\n");
         let para = find_block(&ast, "paragraph");
         let link = find_child(para, "link");
         assert_eq!(link["href"], "./rf.pdf");
         assert_eq!(link["attrs"]["tooltip"], "docs");
-        assert_eq!(link["attrs"]["download"], "true");
+        assert_eq!(link["attrs"]["download"], true);
     }
 
     #[test]
     fn link_without_attrs_still_works() {
-        let ast = parse_body("[text](https://example.com)\n");
+        let ast = parse_checked("[text](https://example.com)\n");
         let para = find_block(&ast, "paragraph");
         let link = find_child(para, "link");
         assert_eq!(link["href"], "https://example.com");
@@ -376,17 +522,17 @@ $$
 
     #[test]
     fn image_with_attrs() {
-        let ast = parse_body("![Mixer chain](./mixer.png){width=480 class=diagram}\n");
+        let ast = parse_checked("![Mixer chain](./mixer.png){width=480 class=diagram}\n");
         let para = find_block(&ast, "paragraph");
         let img = find_child(para, "image");
         assert_eq!(img["src"], "./mixer.png");
-        assert_eq!(img["attrs"]["width"], "480");
+        assert_eq!(img["attrs"]["width"], 480);
         assert_eq!(img["attrs"]["class"], "diagram");
     }
 
     #[test]
     fn blockquote_with_inline_paragraph_children() {
-        let ast = parse_body("> hello **world**\n");
+        let ast = parse_checked("> hello **world**\n");
         let blockquote = find_block(&ast, "blockquote");
         let para = find_child(blockquote, "paragraph");
         assert_eq!(children(para)[0]["text"], "hello ");
@@ -395,7 +541,7 @@ $$
 
     #[test]
     fn list_item_with_nested_list() {
-        let ast = parse_body("- item\n  - nested\n");
+        let ast = parse_checked("- item\n  - nested\n");
         let list = find_block(&ast, "list");
         let item = &list["items"].as_array().unwrap()[0];
         let nested = item["children"]
@@ -410,7 +556,7 @@ $$
 
     #[test]
     fn blockquote_with_fenced_block() {
-        let ast = parse_body("> ```js\n> alert(1)\n> ```\n");
+        let ast = parse_checked("> ```js\n> alert(1)\n> ```\n");
         let blockquote = find_block(&ast, "blockquote");
         let fenced = find_child(blockquote, "fenced");
         assert_eq!(fenced["name"], "js");
@@ -419,28 +565,28 @@ $$
 
     #[test]
     fn gfm_alert_note_blockquote_kind() {
-        let ast = parse_body("> [!NOTE]\n> body\n");
+        let ast = parse_checked("> [!NOTE]\n> body\n");
         let blockquote = find_block(&ast, "blockquote");
         assert_eq!(blockquote["kind"], "note");
     }
 
     #[test]
     fn gfm_alert_warning_blockquote_kind() {
-        let ast = parse_body("> [!WARNING]\n> body\n");
+        let ast = parse_checked("> [!WARNING]\n> body\n");
         let blockquote = find_block(&ast, "blockquote");
         assert_eq!(blockquote["kind"], "warning");
     }
 
     #[test]
     fn inline_math_in_heading_children() {
-        let ast = parse_body("# Sum $x$\n");
+        let ast = parse_checked("# Sum $x$\n");
         let heading = find_block(&ast, "heading");
         assert_eq!(find_child(heading, "math_inline")["src"], "x");
     }
 
     #[test]
     fn display_math_between_paragraphs() {
-        let ast = parse_body("One\n\n$$\nA\n$$\n\nTwo\n");
+        let ast = parse_checked("One\n\n$$\nA\n$$\n\nTwo\n");
         let first = ast
             .iter()
             .position(|node| {
@@ -464,14 +610,14 @@ $$
 
     #[test]
     fn table_with_column_alignment() {
-        let ast = parse_body("| L | C | R |\n| :-- | :-: | --: |\n| a | b | c |\n");
+        let ast = parse_checked("| L | C | R |\n| :-- | :-: | --: |\n| a | b | c |\n");
         let table = find_block(&ast, "table");
         assert_eq!(table["align"], json!(["left", "center", "right"]));
     }
 
     #[test]
     fn table_cell_with_inline_markup() {
-        let ast = parse_body("| H |\n| - |\n| **x** |\n");
+        let ast = parse_checked("| H |\n| - |\n| **x** |\n");
         let table = find_block(&ast, "table");
         let row = &table["rows"].as_array().unwrap()[0];
         let cell = &row.as_array().unwrap()[0];
@@ -480,28 +626,28 @@ $$
 
     #[test]
     fn strikethrough_node_in_paragraph() {
-        let ast = parse_body("~~gone~~\n");
+        let ast = parse_checked("~~gone~~\n");
         let para = find_block(&ast, "paragraph");
         assert_eq!(find_child(para, "del")["t"], "del");
     }
 
     #[test]
     fn superscript_node_in_paragraph() {
-        let ast = parse_body("^up^\n");
+        let ast = parse_checked("^up^\n");
         let para = find_block(&ast, "paragraph");
         assert_eq!(find_child(para, "sup")["t"], "sup");
     }
 
     #[test]
     fn subscript_node_in_paragraph() {
-        let ast = parse_body("~down~\n");
+        let ast = parse_checked("~down~\n");
         let para = find_block(&ast, "paragraph");
         assert_eq!(find_child(para, "sub")["t"], "sub");
     }
 
     #[test]
     fn link_with_title() {
-        let ast = parse_body("[text](url \"title\")\n");
+        let ast = parse_checked("[text](url \"title\")\n");
         let para = find_block(&ast, "paragraph");
         let link = find_child(para, "link");
         assert_eq!(link["title"], "title");
@@ -509,7 +655,7 @@ $$
 
     #[test]
     fn image_without_attrs_omits_attrs_field() {
-        let ast = parse_body("![alt](img.png)\n");
+        let ast = parse_checked("![alt](img.png)\n");
         let para = find_block(&ast, "paragraph");
         let image = find_child(para, "image");
         assert_eq!(image["src"], "img.png");
@@ -518,14 +664,14 @@ $$
 
     #[test]
     fn footnote_reference_node() {
-        let ast = parse_body("ref[^1]\n\n[^1]: body\n");
+        let ast = parse_checked("ref[^1]\n\n[^1]: body\n");
         let para = find_block(&ast, "paragraph");
         assert_eq!(find_child(para, "footnote_ref")["label"], "1");
     }
 
     #[test]
     fn footnote_definition_block() {
-        let ast = parse_body("ref[^1]\n\n[^1]: body\n");
+        let ast = parse_checked("ref[^1]\n\n[^1]: body\n");
         let def = find_block(&ast, "footnote_def");
         assert_eq!(def["label"], "1");
         assert_eq!(find_child(def, "paragraph")["t"], "paragraph");
@@ -533,7 +679,7 @@ $$
 
     #[test]
     fn widget_at_start_of_paragraph() {
-        let ast = parse_body(":[LO]{tooltip text=hi} end\n");
+        let ast = parse_checked(":[LO]{tooltip text=hi} end\n");
         let para = find_block(&ast, "paragraph");
         assert_eq!(children(para)[0]["t"], "widget");
         assert_eq!(children(para)[1]["text"], " end");
@@ -541,7 +687,7 @@ $$
 
     #[test]
     fn widget_at_end_of_paragraph() {
-        let ast = parse_body("start :[LO]{tooltip text=hi}\n");
+        let ast = parse_checked("start :[LO]{tooltip text=hi}\n");
         let para = find_block(&ast, "paragraph");
         let last = children(para).last().unwrap();
         assert_eq!(last["t"], "widget");
@@ -550,7 +696,7 @@ $$
 
     #[test]
     fn multiple_widgets_in_same_paragraph() {
-        let ast = parse_body("A :[X]{w} B :[Y]{z}\n");
+        let ast = parse_checked("A :[X]{w} B :[Y]{z}\n");
         let para = find_block(&ast, "paragraph");
         assert_eq!(
             children(para)
@@ -563,19 +709,19 @@ $$
 
     #[test]
     fn indented_code_block_uses_empty_name() {
-        let ast = parse_body("    code\n");
+        let ast = parse_checked("    code\n");
         assert_eq!(ast[0]["name"], "");
     }
 
     #[test]
     fn fenced_block_without_info_has_empty_name() {
-        let ast = parse_body("```\nplain\n```\n");
+        let ast = parse_checked("```\nplain\n```\n");
         assert_eq!(ast[0]["name"], "");
     }
 
     #[test]
     fn fenced_block_flag_only_attr() {
-        let ast = parse_body("```python flag\nprint(1)\n```\n");
+        let ast = parse_checked("```python flag\nprint(1)\n```\n");
         assert_eq!(ast[0]["name"], "python");
         assert_eq!(ast[0]["attrs"], json!({ "flag": true }));
     }
@@ -594,15 +740,15 @@ $$
 
     #[test]
     fn hard_break_node_in_paragraph() {
-        let ast = parse_body("a  \nb\n");
+        let ast = parse_checked("a  \nb\n");
         let para = find_block(&ast, "paragraph");
         assert_eq!(find_child(para, "hard_break")["t"], "hard_break");
     }
 
     #[test]
-    fn site_asset_schema_version_is_1_2() {
-        assert_eq!(SiteAsset::SCHEMA_MAJOR, 1);
-        assert_eq!(SiteAsset::SCHEMA_MINOR, 2);
+    fn site_asset_schema_version_is_2_0() {
+        assert_eq!(SiteAsset::SCHEMA_MAJOR, 2);
+        assert_eq!(SiteAsset::SCHEMA_MINOR, 0);
     }
 
     #[test]
@@ -614,7 +760,7 @@ $$
 
     #[test]
     fn directive_basic() {
-        let ast = parse_body(":::note\nhello\n:::\n");
+        let ast = parse_checked(":::note\nhello\n:::\n");
         let dir = &ast[0];
         assert_eq!(dir["t"], "directive");
         assert_eq!(dir["name"], "note");
@@ -624,7 +770,7 @@ $$
 
     #[test]
     fn directive_with_attrs() {
-        let ast = parse_body(":::callout type=warning\nbody\n:::\n");
+        let ast = parse_checked(":::callout type=warning\nbody\n:::\n");
         let dir = &ast[0];
         assert_eq!(dir["name"], "callout");
         assert_eq!(dir["attrs"]["type"], "warning");
@@ -632,7 +778,7 @@ $$
 
     #[test]
     fn directive_named_close() {
-        let ast = parse_body(":::tabs\nA\n:::/tabs\n");
+        let ast = parse_checked(":::tabs\nA\n:::/tabs\n");
         let dir = &ast[0];
         assert_eq!(dir["name"], "tabs");
         assert_eq!(dir["children"].as_array().unwrap().len(), 1);
@@ -640,7 +786,7 @@ $$
 
     #[test]
     fn directive_bare_close() {
-        let ast = parse_body(":::tabs\nA\n:::\n");
+        let ast = parse_checked(":::tabs\nA\n:::\n");
         let dir = &ast[0];
         assert_eq!(dir["name"], "tabs");
         assert_eq!(dir["children"].as_array().unwrap().len(), 1);
@@ -648,7 +794,7 @@ $$
 
     #[test]
     fn directive_nested() {
-        let ast = parse_body(":::columns\n:::col\nA\n:::\n:::\n");
+        let ast = parse_checked(":::columns\n:::col\nA\n:::\n:::\n");
         let outer = &ast[0];
         assert_eq!(outer["name"], "columns");
         let inner = &outer["children"][0];
@@ -657,7 +803,7 @@ $$
 
     #[test]
     fn directive_fenced_guard() {
-        let ast = parse_body("```\n:::fake\n```\n");
+        let ast = parse_checked("```\n:::fake\n```\n");
         let fenced = &ast[0];
         assert_eq!(fenced["t"], "fenced");
         assert!(fenced["raw"].as_str().unwrap().contains(":::fake"));
@@ -665,7 +811,7 @@ $$
 
     #[test]
     fn directive_ranges_correct() {
-        let ast = parse_body("A\n\n:::note\nB\n:::\n\nC\n");
+        let ast = parse_checked("A\n\n:::note\nB\n:::\n\nC\n");
         assert_eq!(ast.len(), 3);
         assert_eq!(ast[0]["t"], "paragraph");
         assert_eq!(ast[1]["t"], "directive");
@@ -674,7 +820,7 @@ $$
 
     #[test]
     fn directive_mixed_content() {
-        let ast = parse_body("# Head\n\n:::note\nA\n:::\n\nPara\n");
+        let ast = parse_checked("# Head\n\n:::note\nA\n:::\n\nPara\n");
         assert_eq!(ast[0]["t"], "heading");
         assert_eq!(ast[1]["t"], "directive");
         assert_eq!(ast[2]["t"], "paragraph");
@@ -718,7 +864,7 @@ $$
 
     #[test]
     fn widget_across_softbreak() {
-        let ast = parse_body(":[LO]{tooltip\ntext=hi}\n");
+        let ast = parse_checked(":[LO]{tooltip\ntext=hi}\n");
         let para = &ast[0];
         let widget = &para["children"][0];
         assert_eq!(widget["t"], "widget");
@@ -727,12 +873,221 @@ $$
 
     #[test]
     fn link_attrs_remainder() {
-        let ast = parse_body("[text](url){key=val} more\n");
+        let ast = parse_checked("[text](url){key=val} more\n");
         let para = &ast[0];
         let children = para["children"].as_array().unwrap();
         assert_eq!(children[0]["t"], "link");
         assert_eq!(children[0]["attrs"]["key"], "val");
         assert_eq!(children[1]["text"], " more");
+    }
+
+    // -----------------------------------------------------------------------
+    // TASK-CORE-02 v2.0 hardening tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn fenced_and_directive_no_whitespace_attrs_and_typed_values() {
+        let md = "```rust{linenos #c1 .dark .mono highlight=[1, 3, \"a b\"] ratio=1.5 flag=\"true\"}\nlet x = 1;\n```\n\n:::tabs{#main .wide cols=2 open=true label='a \"b\"'}\ninner\n:::\n";
+        let ast = parse_checked(md);
+        let fenced = &ast[0];
+        assert_eq!(fenced["t"], "fenced");
+        assert_eq!(fenced["name"], "rust");
+        assert_eq!(fenced["id"], "c1");
+        assert_eq!(fenced["classes"], json!(["dark", "mono"]));
+        assert_eq!(fenced["attrs"]["linenos"], true);
+        assert_eq!(fenced["attrs"]["highlight"], json!(["1", "3", "a b"]));
+        assert_eq!(fenced["attrs"]["ratio"], 1.5);
+        assert_eq!(fenced["attrs"]["flag"], "true");
+
+        let dir = &ast[1];
+        assert_eq!(dir["t"], "directive");
+        assert_eq!(dir["name"], "tabs");
+        assert_eq!(dir["id"], "main");
+        assert_eq!(dir["classes"], json!(["wide"]));
+        assert_eq!(dir["attrs"]["cols"], 2);
+        assert_eq!(dir["attrs"]["open"], true);
+        assert_eq!(dir["attrs"]["label"], "a \"b\"");
+    }
+
+    #[test]
+    fn heading_bare_flag_becomes_true_not_null() {
+        let ast = parse_checked("# Title { #hid .hcls toc count=3 ratio=2.5 flag=\"false\" }\n");
+        let h = find_block(&ast, "heading");
+        assert_eq!(h["id"], "hid");
+        assert_eq!(h["classes"], json!(["hcls"]));
+        assert_eq!(h["attrs"]["toc"], true);
+        assert_eq!(h["attrs"]["count"], 3);
+        assert_eq!(h["attrs"]["ratio"], 2.5);
+        assert_eq!(h["attrs"]["flag"], "false");
+    }
+
+    #[test]
+    fn directive_mismatched_close_ignored_and_unclosed_unwinds() {
+        let ast = parse_checked(":::note\n# H\n\n:::/other\n\nB\n:::\n");
+        assert_eq!(ast.len(), 1);
+        assert_eq!(ast[0]["t"], "directive");
+        assert_eq!(ast[0]["name"], "note");
+        assert_eq!(ast[0]["children"][0]["t"], "heading");
+        assert_eq!(ast[0]["children"][1]["children"][0]["text"], ":::/other");
+        assert_eq!(ast[0]["children"][2]["children"][0]["text"], "B");
+
+        let unclosed = parse_checked(":::note\n> quoted\n\n:::unclosed\nstill plain\n");
+        assert!(unclosed.iter().all(|b| b["t"] != "directive"));
+    }
+
+    #[test]
+    fn directive_inside_blockquote_and_list_items() {
+        let md = "> :::note\n> quoted body\n> :::\n>\n> after\n\n- :::tip\n  item directive\n  :::\n\n10. intro\n    :::warning\n    deep item\n    :::\n";
+        let ast = parse_checked(md);
+        let bq = &ast[0];
+        assert_eq!(bq["t"], "blockquote");
+        assert_eq!(bq["children"][0]["t"], "directive");
+        assert_eq!(bq["children"][0]["name"], "note");
+        assert_eq!(
+            bq["children"][0]["children"][0]["children"][0]["text"],
+            "quoted body"
+        );
+        assert_eq!(bq["children"][1]["t"], "paragraph");
+
+        let ul = &ast[1];
+        assert_eq!(ul["t"], "list");
+        let li_dir = &ul["items"][0]["children"][0];
+        assert_eq!(li_dir["t"], "directive");
+        assert_eq!(li_dir["name"], "tip");
+
+        let ol = &ast[2];
+        assert_eq!(ol["t"], "list");
+        assert_eq!(ol["start"], 10);
+        assert_eq!(ol["items"][0]["children"][1]["t"], "directive");
+        assert_eq!(ol["items"][0]["children"][1]["name"], "warning");
+    }
+
+    #[test]
+    fn directive_nested_doc_relative_ranges_and_indented_fence_guard() {
+        let body =
+            "Lead\n\n:::outer\n:::inner\nhi :[w]{badge}\n:::\n:::\n\n    :::not_a_directive\n";
+        let ast = parse_checked(body);
+        let outer = &ast[1];
+        assert_eq!(outer["t"], "directive");
+        let orng = outer["range"].as_array().unwrap();
+        let ostart = orng[0].as_u64().unwrap() as usize;
+        let oend = orng[1].as_u64().unwrap() as usize;
+        assert!(body[ostart..oend].starts_with(":::outer"));
+        assert!(body[ostart..oend].trim_end().ends_with(":::"));
+
+        let inner = &outer["children"][0];
+        let irng = inner["range"].as_array().unwrap();
+        let istart = irng[0].as_u64().unwrap() as usize;
+        let iend = irng[1].as_u64().unwrap() as usize;
+        assert!(body[istart..iend].starts_with(":::inner"));
+
+        let widget = find_child(&inner["children"][0], "widget");
+        let wrng = widget["range"].as_array().unwrap();
+        let wstart = wrng[0].as_u64().unwrap() as usize;
+        let wend = wrng[1].as_u64().unwrap() as usize;
+        assert_eq!(&body[wstart..wend], ":[w]{badge}");
+
+        assert_eq!(ast[2]["t"], "fenced");
+        assert_eq!(ast[2]["name"], "");
+    }
+
+    #[test]
+    fn widget_rich_inline_nested_brackets_and_nested_widget() {
+        let md =
+            "Click :[**bold** `code` and :[nested [x]]{badge}]{tooltip #t1 .pill text=\"a {b}\"}\n";
+        let ast = parse_checked(md);
+        let para = find_block(&ast, "paragraph");
+        let w = find_child(para, "widget");
+        assert_eq!(w["name"], "tooltip");
+        assert_eq!(w["id"], "t1");
+        assert_eq!(w["classes"], json!(["pill"]));
+        assert_eq!(w["attrs"]["text"], "a {b}");
+        assert_eq!(find_child(w, "strong")["t"], "strong");
+        assert_eq!(find_child(w, "code_span")["text"], "code");
+        let inner = find_child(w, "widget");
+        assert_eq!(inner["name"], "badge");
+        assert_eq!(inner["children"][0]["text"], "nested [x]");
+    }
+
+    #[test]
+    fn widget_unclosed_or_empty_braces_unwind_safely() {
+        let ast = parse_checked("A :[**unclosed**\n\nB :[empty]{}\n\nC :[missing_close\n");
+        assert_eq!(ast.len(), 3);
+        assert_eq!(children(&ast[0])[0]["text"], "A :[");
+        assert_eq!(find_child(&ast[0], "strong")["t"], "strong");
+        assert_eq!(children(&ast[1])[0]["text"], "B :[empty]{}");
+        assert_eq!(children(&ast[2])[0]["text"], "C :[missing_close");
+    }
+
+    #[test]
+    fn widget_crlf_softbreak_exact_ranges() {
+        let body = "A :[hello\r\nworld]{tooltip} B\r\n";
+        let ast = parse_checked(body);
+        let para = find_block(&ast, "paragraph");
+        let w = find_child(para, "widget");
+        let wr = w["range"].as_array().unwrap();
+        let slice = &body[wr[0].as_u64().unwrap() as usize..wr[1].as_u64().unwrap() as usize];
+        assert_eq!(slice, ":[hello\r\nworld]{tooltip}");
+        assert_eq!(w["children"][0]["text"], "hello\nworld");
+    }
+
+    #[test]
+    fn link_and_image_balanced_attrs_and_spaced_braces() {
+        let ast = parse_checked(
+            "[go](https://x.test){#l1 .btn .primary tooltip=\"a } b\" n=42}\n\n![pic](a.png){#i1 .hero} and [Plain](./doc.pdf) {not attrs}\n",
+        );
+        let link = find_child(&ast[0], "link");
+        assert_eq!(link["id"], "l1");
+        assert_eq!(link["classes"], json!(["btn", "primary"]));
+        assert_eq!(link["attrs"]["tooltip"], "a } b");
+        assert_eq!(link["attrs"]["n"], 42);
+
+        let img = find_child(&ast[1], "image");
+        assert_eq!(img["id"], "i1");
+        assert_eq!(img["classes"], json!(["hero"]));
+
+        let plain_link = find_child(&ast[1], "link");
+        assert!(plain_link.get("attrs").is_none());
+        assert!(children(&ast[1]).iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("{not attrs}"))
+        }));
+    }
+
+    #[test]
+    fn hr_math_block_in_blockquote_and_raw_html_preserved() {
+        let ast = parse_checked(
+            "> ---\n>\n> $$\n> x + 1\n> $$\n\n<div>block html</div>\n\ninline <span>hi</span> end\n",
+        );
+        let bq = &ast[0];
+        assert_eq!(bq["t"], "blockquote");
+        assert_eq!(find_child(bq, "hr")["t"], "hr");
+        assert_eq!(find_child(bq, "math_block")["src"], "\nx + 1\n");
+
+        let hb = find_block(&ast, "html_block");
+        assert!(
+            hb["html"]
+                .as_str()
+                .unwrap()
+                .contains("<div>block html</div>")
+        );
+
+        let para = ast.last().unwrap();
+        assert_eq!(find_child(para, "raw_html")["html"], "<span>");
+    }
+
+    #[test]
+    fn legacy_helpers_parse_fence_info_and_attr_block_still_work() {
+        let (name, map) = crate::ast::parse_fence_info("python{execute=true #c1 .hl}");
+        assert_eq!(name, "python");
+        assert_eq!(map.get("execute"), Some(&json!(true)));
+        let flat = crate::event_filter::parse_attr_block("#x .y k=10");
+        assert_eq!(flat.get("k"), Some(&json!(10)));
+        assert_eq!(
+            crate::event_filter::tokenize_attrs("a='hello world' b=2"),
+            vec!["a=hello world", "b=2"]
+        );
     }
 
     #[test]
@@ -773,5 +1128,448 @@ $$
         let bad = "{ not json }";
         let res = crate::validate_asset_json_str(bad);
         assert!(res.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Review Findings #1 - #11 Regression Tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn review_1_widget_syntax_inside_code_and_html_blocks_preserved() {
+        let md = "```md\nPress :[Ctrl]{kbd} now\n```\n\n<div>\n:[Not]{widget}\n</div>\n\n~~~txt\n:[Also]{raw}\n~~~\n";
+        let ast = parse_checked(md);
+        assert_eq!(ast[0]["t"], "fenced");
+        assert_eq!(ast[0]["raw"], "Press :[Ctrl]{kbd} now");
+        assert_eq!(ast[1]["t"], "html_block");
+        assert!(ast[1]["html"].as_str().unwrap().contains(":[Not]{widget}"));
+        assert_eq!(ast[2]["t"], "fenced");
+        assert_eq!(ast[2]["raw"], ":[Also]{raw}");
+    }
+
+    #[test]
+    fn review_2_directive_in_list_with_blockquote_utf8_no_panic_no_truncation() {
+        let md1 = "- :::note\n  > aé\n  :::\n";
+        let ast1 = parse_checked(md1);
+        let li1 = &ast1[0]["items"][0]["children"][0];
+        assert_eq!(li1["t"], "directive");
+        assert_eq!(li1["children"][0]["t"], "blockquote");
+        assert_eq!(
+            li1["children"][0]["children"][0]["children"][0]["text"],
+            "aé"
+        );
+
+        let md2 = "- :::note\n  > hello\n  :::\n";
+        let ast2 = parse_checked(md2);
+        let bq2 = &ast2[0]["items"][0]["children"][0]["children"][0];
+        assert_eq!(bq2["children"][0]["children"][0]["text"], "hello");
+
+        let md3 = "1. :::note\n> $$日本{";
+        let (ast3, diags3) = parse_checked_with_diags(md3);
+        assert!(!ast3.is_empty());
+        assert!(diags3.iter().any(|d| d.code == "directive.unclosed"));
+    }
+
+    #[test]
+    fn review_3_html_comments_and_blocks_guard_directives() {
+        let comment_md = "<!--\n:::note\nsecret\n:::\n-->\n";
+        let ast1 = parse_checked(comment_md);
+        assert_eq!(ast1.len(), 1);
+        assert_eq!(ast1[0]["t"], "html_block");
+        assert!(ast1[0]["html"].as_str().unwrap().contains(":::note"));
+
+        let div_md = "<div>\n:::note\nx\n:::\n</div>\n";
+        let ast2 = parse_checked(div_md);
+        assert_eq!(ast2.len(), 1);
+        assert_eq!(ast2[0]["t"], "html_block");
+        assert!(ast2[0]["html"].as_str().unwrap().contains("<div>"));
+        assert!(ast2[0]["html"].as_str().unwrap().contains(":::note"));
+        assert!(!ast2[0]["html"].as_str().unwrap().contains("<!--"));
+    }
+
+    #[test]
+    fn review_4_unclosed_directive_no_deflist_and_variable_colon_fence() {
+        let (unclosed_ast, diags) = parse_checked_with_diags("A\n:::note\nbody\n");
+        assert!(unclosed_ast.iter().all(|b| b["t"] != "definition_list"));
+        assert!(diags.iter().any(|d| d.code == "directive.unclosed"));
+
+        let colon4 = "::::outer\n:::inner\nhi\n:::\n::::\n";
+        let ast4 = parse_checked(colon4);
+        assert_eq!(ast4[0]["t"], "directive");
+        assert_eq!(ast4[0]["name"], "outer");
+        assert_eq!(ast4[0]["children"][0]["t"], "directive");
+        assert_eq!(ast4[0]["children"][0]["name"], "inner");
+
+        let bare4 = parse_checked("::::\n");
+        assert_eq!(bare4[0]["t"], "paragraph");
+        assert_eq!(bare4[0]["children"][0]["text"], "::::");
+
+        let rescue_md = ":::outer\n:::inner\nsaved\n:::\ntail\n";
+        let (rescued_ast, r_diags) = parse_checked_with_diags(rescue_md);
+        assert!(r_diags.iter().any(|d| d.code == "directive.unclosed"));
+        assert!(
+            rescued_ast
+                .iter()
+                .any(|b| b["t"] == "directive" && b["name"] == "inner")
+        );
+        assert!(rescued_ast.iter().all(|b| b["t"] != "definition_list"));
+    }
+
+    #[test]
+    fn review_5_display_math_in_inline_contexts_normalizes_to_math_inline() {
+        let (h_ast, h_diags) = parse_checked_with_diags("# T $$x$$\n");
+        let h = &h_ast[0];
+        assert_eq!(h["t"], "heading");
+        assert_eq!(find_child(h, "math_inline")["src"], "x");
+        assert!(h_diags.iter().any(|d| d.code == "math.inline_fallback"));
+
+        let (s_ast, s_diags) = parse_checked_with_diags("**$$x$$**\n");
+        let strong = find_child(&s_ast[0], "strong");
+        assert_eq!(find_child(strong, "math_inline")["src"], "x");
+        assert!(s_diags.iter().any(|d| d.code == "math.inline_fallback"));
+
+        let (t_ast, _) = parse_checked_with_diags("| H |\n| - |\n| $$y$$ |\n");
+        let cell = &t_ast[0]["rows"][0][0];
+        assert_eq!(find_child(cell, "math_inline")["src"], "y");
+    }
+
+    #[test]
+    fn review_6_unified_attrs_headings_widgets_links_with_escapes_and_md_chars() {
+        let h_ast = parse_checked("# Heading {title=\"a b\" #hid .hcls n=7}\n");
+        assert_eq!(h_ast[0]["id"], "hid");
+        assert_eq!(h_ast[0]["classes"], json!(["hcls"]));
+        assert_eq!(h_ast[0]["attrs"]["title"], "a b");
+        assert_eq!(h_ast[0]["attrs"]["n"], 7);
+
+        let h_escaped = parse_checked("# Literal \\{#not-id\\}\n");
+        assert!(h_escaped[0].get("id").is_none());
+
+        let w_ast =
+            parse_checked("Press :[x]{tip text=\"*bold*\" esc=\"say \\\"hi\\\"\"} and *later*\n");
+        let p_children = children(&w_ast[0]);
+        let w = &p_children[1];
+        assert_eq!(w["t"], "widget");
+        assert_eq!(w["attrs"]["text"], "*bold*");
+        assert_eq!(w["attrs"]["esc"], "say \"hi\"");
+        let star_ast = parse_checked(":[x]{tip text=\"*\"} and *later*\n");
+        assert_eq!(find_child(&star_ast[0], "widget")["attrs"]["text"], "*");
+        assert!(
+            find_child(&star_ast[0], "em")["children"][0]["text"] == "later",
+            "unexpected star_ast: {:?}",
+            star_ast
+        );
+        let swallowed_star = parse_checked(":[x]{tip text=\" *b\"} and a* c\n");
+        assert_eq!(
+            find_child(&swallowed_star[0], "widget")["attrs"]["text"],
+            " *b"
+        );
+        assert!(
+            children(&swallowed_star[0]).iter().any(|c| {
+                c.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains("a* c"))
+            }),
+            "unexpected swallowed_star: {:?}",
+            swallowed_star
+        );
+
+        let l_ast = parse_checked("[go](u){msg=\"say \\\"hi\\\" *x*\"}\n");
+        let link = find_child(&l_ast[0], "link");
+        assert_eq!(link["attrs"]["msg"], "say \"hi\" *x*");
+    }
+
+    #[test]
+    fn review_7_lossless_number_coercion() {
+        let ast = parse_checked(
+            "```rs zip=02134 version=1.10 big=12345678901234567890 num=42 neg=-7 flt=1.5\ncode\n```\n",
+        );
+        let attrs = &ast[0]["attrs"];
+        assert_eq!(attrs["zip"], "02134");
+        assert_eq!(attrs["version"], "1.10");
+        assert_eq!(attrs["big"], "12345678901234567890");
+        assert_eq!(attrs["num"], 42);
+        assert_eq!(attrs["neg"], -7);
+        assert_eq!(attrs["flt"], 1.5);
+    }
+
+    #[test]
+    fn review_8_widget_name_validation_and_quoted_hash() {
+        let (ast, diags) = parse_checked_with_diags(":[x]{#id kbd}\n");
+        assert!(children(&ast[0]).iter().all(|c| c["t"] != "widget"));
+        assert!(diags.iter().any(|d| d.code == "widget.invalid_attrs"));
+
+        let q_ast = parse_checked(":[x]{w label=\"#notid\" \"#also_not\"}\n");
+        let w = find_child(&q_ast[0], "widget");
+        assert!(w.get("id").is_none());
+        assert_eq!(w["attrs"]["label"], "#notid");
+        assert_eq!(w["attrs"]["#also_not"], true);
+    }
+
+    #[test]
+    fn review_9_deep_nesting_linear_and_max_depth_capped() {
+        let mut s = String::new();
+        for i in 0..80 {
+            s.push_str(&format!(":::d{i}\n"));
+        }
+        s.push_str("core\n");
+        for _ in 0..80 {
+            s.push_str(":::\n");
+        }
+        let (ast, diags) = parse_checked_with_diags(&s);
+        assert!(diags.iter().any(|d| d.code == "directive.max_depth"));
+        assert!(!ast.is_empty());
+    }
+
+    #[test]
+    fn review_10_tabs_and_bom_handling() {
+        let tab_md = ">\t:::note\n>\thi\n>\t:::\n\n-\t:::tip\n\tbody\n\t:::\n";
+        let ast = parse_checked(tab_md);
+        assert_eq!(ast[0]["t"], "blockquote");
+        assert_eq!(ast[0]["children"][0]["t"], "directive");
+        assert_eq!(ast[0]["children"][0]["name"], "note");
+        assert_eq!(ast[1]["t"], "list");
+        assert_eq!(ast[1]["items"][0]["children"][0]["t"], "directive");
+        assert_eq!(ast[1]["items"][0]["children"][0]["name"], "tip");
+
+        let bom_doc = "\u{FEFF}---\ntitle: BomDoc\n---\n# Hi\n";
+        let out = parse_document_with_diagnostics(bom_doc).unwrap();
+        assert_eq!(out.asset.meta.unwrap()["title"], "BomDoc");
+        assert_eq!(out.asset.ast[0]["t"], "heading");
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == "frontmatter.bom_stripped")
+        );
+    }
+
+    #[test]
+    fn review_11_diagnostics_emitted_on_fallbacks() {
+        let (_, d1) = parse_body_with_diagnostics(":::open\nbody\n");
+        assert!(d1.iter().any(|d| d.code == "directive.unclosed"));
+        let (_, d2) = parse_body_with_diagnostics(":::open\n:::/wrong\n:::\n");
+        assert!(d2.iter().any(|d| d.code == "directive.mismatched_close"));
+        let (_, d3) = parse_body_with_diagnostics(":[broken");
+        assert!(d3.iter().any(|d| d.code == "widget.unclosed"));
+        // Clean parse produces zero diagnostics
+        let (_, clean) = parse_body_with_diagnostics("# Clean\n\n:::note\nok\n:::\n");
+        assert!(clean.is_empty());
+        // Public parse_body wrapper parity
+        assert_eq!(parse_body("# Clean\n").len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Review round 2 regression tests
+    // -----------------------------------------------------------------------
+
+    fn text_of(node: &Value) -> String {
+        children(node)
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn review2_widget_at_line_start_continues_paragraph() {
+        let ast = parse_checked("a\n:[x]{kbd}\n");
+        assert_eq!(ast.len(), 1, "must stay one paragraph: {ast:?}");
+        assert_eq!(ast[0]["t"], "paragraph");
+        assert_eq!(ast[0]["range"], json!([0, 12]));
+        let kids = children(&ast[0]);
+        assert_eq!(kids[0]["text"], "a\n");
+        assert_eq!(kids[1]["t"], "widget");
+        assert_eq!(kids[1]["name"], "kbd");
+        assert_eq!(kids[1]["range"], json!([2, 11]));
+
+        // Same inside a blockquote and a list item
+        let bq = parse_checked("> a\n> :[x]{kbd}\n");
+        assert_eq!(children(&bq[0]).len(), 1);
+        assert_eq!(children(&children(&bq[0])[0])[1]["t"], "widget");
+        let li = parse_checked("- a\n  :[x]{kbd}\n");
+        let item = &li[0]["items"][0];
+        assert!(children(item).iter().any(|c| c["t"] == "widget"));
+        assert!(children(item).iter().all(|c| c["t"] != "definition_list"));
+
+        // Any other `:x` continuation line stays paragraph text
+        let ast = parse_checked("Ratio\n:: odd\n");
+        assert_eq!(ast.len(), 1);
+        assert_eq!(text_of(&ast[0]), "Ratio\n:: odd");
+    }
+
+    #[test]
+    fn review2_genuine_definition_list_survives_false_marker() {
+        let md = "Apple\n: a fruit\n\nRatio\n:: odd\n";
+        let ast = parse_checked(md);
+        assert_eq!(ast.len(), 2, "{ast:?}");
+        assert_eq!(ast[0]["t"], "definition_list");
+        let items = ast[0]["items"].as_array().unwrap();
+        assert_eq!(items[0]["t"], "_def_title");
+        assert_eq!(text_of(&items[0]), "Apple");
+        assert_eq!(items[1]["t"], "_def_body");
+        assert_eq!(text_of(&items[1]), "a fruit");
+        assert_eq!(ast[1]["t"], "paragraph");
+        assert_eq!(text_of(&ast[1]), "Ratio\n:: odd");
+
+        // The list ends at its last item, not over the paragraph pulldown-cmark looked ahead into
+        let list_end = ast[0]["range"][1].as_u64().unwrap();
+        let para_start = ast[1]["range"][0].as_u64().unwrap();
+        assert!(list_end <= para_start, "{ast:?}");
+
+        // Plain definition lists are unaffected
+        let ast = parse_checked("A\n: one\n\nB\n: two\n");
+        assert_eq!(ast.len(), 1);
+        assert_eq!(ast[0]["items"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn review2_guarded_colon_restored_in_every_raw_context() {
+        let ast = parse_checked("```\n:x\n```\n");
+        assert_eq!(ast[0]["raw"], ":x");
+
+        let ast = parse_checked("    code\n    :x\n");
+        assert_eq!(ast[0]["raw"], "code\n:x");
+
+        let ast = parse_checked("<div>\n:x\n</div>\n");
+        assert_eq!(ast[0]["html"], "<div>\n:x\n</div>\n");
+
+        let ast = parse_checked("`a\n:b`\n");
+        assert!(
+            children(&ast[0])[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(":b")
+        );
+
+        let ast = parse_checked("[l](u \"t\n:x\")\n");
+        assert_eq!(children(&ast[0])[0]["title"], "t\n:x");
+
+        let ast = parse_checked("$a\n:b$\n");
+        assert!(children(&ast[0])[0]["src"].as_str().unwrap().contains(":b"));
+
+        // A control character already present in the source is preserved verbatim
+        let ast = parse_checked("\u{1}a\n:x\n");
+        assert_eq!(text_of(&ast[0]), "\u{1}a\n:x");
+    }
+
+    #[test]
+    fn review2_table_alignment_rows_still_parse() {
+        let ast = parse_checked("| a | b |\n|:--|--:|\n| 1 | 2 |\n");
+        assert_eq!(ast[0]["t"], "table");
+        assert_eq!(ast[0]["align"], json!(["left", "right"]));
+
+        let ast = parse_checked("a | b\n:-- | :-:\n1 | 2\n");
+        assert_eq!(ast[0]["t"], "table");
+        assert_eq!(ast[0]["align"], json!(["left", "center"]));
+    }
+
+    #[test]
+    fn review2_type7_html_blocks_guard_directives() {
+        for md in [
+            "<span>\n:::note\nx\n:::\n</span>\n",
+            "<my-el a=\"1\" b='2' c=d e>\n:::note\nx\n:::\n</my-el>\n",
+            "<x-card/>\n:::note\nx\n:::\n",
+            "</span>\n:::note\nx\n:::\n",
+            // A lone closing type-1 tag is still a type-7 start (matches pulldown-cmark)
+            "</pre>\n:::note\nx\n:::\n",
+        ] {
+            let ast = parse_checked(md);
+            assert_eq!(ast.len(), 1, "{md:?} -> {ast:?}");
+            assert_eq!(ast[0]["t"], "html_block");
+            let html = ast[0]["html"].as_str().unwrap();
+            assert!(html.contains(":::note"), "{md:?} -> {html:?}");
+            assert!(!html.contains("<!--"), "mask leaked: {html:?}");
+        }
+    }
+
+    #[test]
+    fn review2_type7_html_cannot_interrupt_paragraph_or_be_inline() {
+        // `<span>` after paragraph text is inline HTML, so the directive is still recognised
+        let ast = parse_checked("text\n<span>\n:::note\nx\n:::\n");
+        assert_eq!(ast[0]["t"], "paragraph");
+        assert_eq!(ast[1]["t"], "directive");
+
+        // A tag followed by more content on the line is not a type-7 start
+        let ast = parse_checked("<span>hi</span>\n:::note\nx\n:::\n");
+        assert_eq!(ast[0]["t"], "paragraph");
+        assert_eq!(ast[1]["t"], "directive");
+
+        // After a heading or blank line, a type-7 tag line does start an HTML block
+        let ast = parse_checked("# H\n<span>\n:::note\n:::\n");
+        assert_eq!(ast[1]["t"], "html_block");
+        assert!(ast.iter().all(|b| b["t"] != "directive"));
+    }
+
+    #[test]
+    fn review2_leaving_a_container_ends_fence_and_html_guards() {
+        // A fence inside a blockquote ends when a line leaves the blockquote, so the
+        // following root-level directive must be recognised.
+        let ast = parse_checked("> ```\n> :::note\nout\n\n:::note\nx\n:::\n");
+        assert_eq!(ast[0]["t"], "blockquote");
+        assert_eq!(children(&ast[0])[0]["t"], "fenced");
+        assert_eq!(children(&ast[0])[0]["raw"], ":::note");
+        assert_eq!(ast.last().unwrap()["t"], "directive");
+
+        // An HTML block inside a list item ends when an unindented line leaves the item;
+        // the later tab-indented `:::x` is then root-level indented code, not a directive.
+        let ast = parse_checked("- <x>\n本\n\n\t:::x\n  :::\n");
+        assert_eq!(ast[0]["t"], "list");
+        assert_eq!(ast[1]["t"], "paragraph");
+        assert_eq!(ast[2]["t"], "fenced");
+        assert_eq!(ast[2]["raw"], ":::x");
+        assert!(ast.iter().all(|b| b["t"] != "directive"), "{ast:?}");
+
+        // Content that stays inside the list item keeps the HTML guard active
+        let ast = parse_checked("- <x>\n  :::note\n  :::\n");
+        let item = &ast[0]["items"][0];
+        assert_eq!(children(item)[0]["t"], "html_block");
+        assert!(
+            children(item)[0]["html"]
+                .as_str()
+                .unwrap()
+                .contains(":::note")
+        );
+    }
+
+    #[test]
+    fn review2_fence_info_attrs_read_from_raw_source() {
+        let ast = parse_checked("```rust title=\"a\\\"b\"\nx\n```\n");
+        assert_eq!(ast[0]["name"], "rust");
+        assert_eq!(ast[0]["attrs"]["title"], "a\"b");
+
+        let ast = parse_checked("~~~py {#s .c note=\"x\\\"y\"}\nx\n~~~\n");
+        assert_eq!(ast[0]["id"], "s");
+        assert_eq!(ast[0]["classes"], json!(["c"]));
+        assert_eq!(ast[0]["attrs"]["note"], "x\"y");
+
+        // Inside a blockquote
+        let ast = parse_checked("> ```rust {#a title=\"p\\\"q\"}\n> x\n> ```\n");
+        let fenced = &children(&ast[0])[0];
+        assert_eq!(fenced["id"], "a");
+        assert_eq!(fenced["attrs"]["title"], "p\"q");
+
+        // The name keeps CommonMark escape resolution; a bare name is unchanged
+        let ast = parse_checked("```c\\+\\+ {.x}\nx\n```\n");
+        assert_eq!(ast[0]["name"], "c++");
+        assert_eq!(ast[0]["classes"], json!(["x"]));
+        let ast = parse_checked("```rust\nx\n```\n");
+        assert_eq!(ast[0]["name"], "rust");
+        assert!(ast[0].get("attrs").is_none());
+    }
+
+    #[test]
+    fn review2_nested_directives_keep_following_ranges_exact() {
+        for md in [
+            ":::a\n:::b\nx\n:::\n:::\n\nafter\n",
+            "::::a\n:::b\nx\n:::/b\n::::\n\nafter\n",
+            "- :::a\n  :::b\n  x\n  :::\n  :::\n\nafter\n",
+            "> :::a\n> :::b\n> x\n> :::\n> :::\n\nafter\n",
+            ":::note\n> :::inner\n:::/note\n\nafter\n",
+        ] {
+            let ast = parse_checked(md);
+            let last = ast.last().unwrap();
+            let at = md.find("after").unwrap() as u64;
+            assert_eq!(last["t"], "paragraph", "{md:?}");
+            assert_eq!(last["range"][0].as_u64().unwrap(), at, "{md:?} -> {ast:?}");
+            let text = &children(last)[0];
+            assert_eq!(text["range"], json!([at, at + 5]), "{md:?}");
+        }
     }
 }

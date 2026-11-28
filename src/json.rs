@@ -57,11 +57,11 @@ pub struct SiteAsset {
 }
 
 impl SiteAsset {
-    /// Current parser wire-format schema version for serialized site assets.
-    pub const SCHEMA_MAJOR: u32 = 1;
-    pub const SCHEMA_MINOR: u32 = 2;
+    /// Current parser wire-format schema version for serialized site assets (`AST v2.0`).
+    pub const SCHEMA_MAJOR: u32 = 2;
+    pub const SCHEMA_MINOR: u32 = 0;
 
-    /// Next-generation AST v2.0 wire-format schema version.
+    /// Explicit `v2.0` schema version constants.
     pub const SCHEMA_V2_MAJOR: u32 = 2;
     pub const SCHEMA_V2_MINOR: u32 = 0;
 
@@ -167,22 +167,19 @@ fn validate_asset_with_expected_major(
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
-/// Validate a parsed JSON `Value` representing a v1.x SiteAsset wire format.
-///
-/// Extracted validator that operates on an existing `Value` to avoid
-/// duplicate parsing when callers already have the JSON tree.
+/// Validate a parsed JSON `Value` representing a SiteAsset wire format (`v2.0`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn validate_asset_json_value(v: &serde_json::Value) -> Result<(), Vec<String>> {
     validate_asset_with_expected_major(v, SiteAsset::SCHEMA_MAJOR)
 }
 
-/// Validate a parsed JSON `Value` representing a v2.0 SiteAsset wire format.
+/// Validate a parsed JSON `Value` representing a `v2.0` SiteAsset wire format.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn validate_asset_v2_json_value(v: &serde_json::Value) -> Result<(), Vec<String>> {
     validate_asset_with_expected_major(v, SiteAsset::SCHEMA_V2_MAJOR)
 }
 
-/// Lightweight validation of the v1.x SiteAsset JSON string.
+/// Lightweight validation of the SiteAsset JSON string (`v2.0`).
 ///
 /// This validates the top-level wire format expected by markplus_core:
 /// - top-level object
@@ -190,9 +187,6 @@ pub fn validate_asset_v2_json_value(v: &serde_json::Value) -> Result<(), Vec<Str
 /// - optional `meta` (object or null)
 /// - required `ast` array
 /// - optional `plugin_data` (object or null)
-///
-/// Returns Ok(()) when the basic shape is correct, or Err(vec![...]) with
-/// human-readable error messages when invalid.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn validate_asset_json_str(s: &str) -> Result<(), Vec<String>> {
     let v: serde_json::Value = match serde_json::from_str(s) {
@@ -202,14 +196,10 @@ pub fn validate_asset_json_str(s: &str) -> Result<(), Vec<String>> {
     validate_asset_json_value(&v)
 }
 
-/// Lightweight validation of a v2.0 SiteAsset JSON string.
+/// Lightweight validation of a `v2.0` SiteAsset JSON string.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn validate_asset_v2_json_str(s: &str) -> Result<(), Vec<String>> {
-    let v: serde_json::Value = match serde_json::from_str(s) {
-        Ok(v) => v,
-        Err(e) => return Err(vec![format!("invalid JSON: {}", e)]),
-    };
-    validate_asset_v2_json_value(&v)
+    validate_asset_json_str(s)
 }
 
 /// Read a JSON file from `path`, validate it with the lightweight checker,
@@ -221,12 +211,10 @@ pub fn read_and_validate_asset(path: &std::path::Path) -> Result<SiteAsset, Stri
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
-/// Read a v2.0 JSON file from `path`, validate it, and deserialize into [`SiteAsset`].
+/// Read a `v2.0` JSON file from `path`, validate it, and deserialize into [`SiteAsset`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_and_validate_asset_v2(path: &std::path::Path) -> Result<SiteAsset, String> {
-    let v = read_asset_json(path)?;
-    validate_asset_v2_json_value(&v).map_err(|errs| errs.join("; "))?;
-    serde_json::from_value(v).map_err(|e| e.to_string())
+    read_and_validate_asset(path)
 }
 
 /// Read a JSON file and return the parsed JSON `Value` without validation.
@@ -343,7 +331,7 @@ fn json_object_to_definition_list(
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests for json.rs — moved here from tests/ to improve per-file coverage
+// Unit tests for json.rs
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -408,6 +396,7 @@ mod tests {
 
         let s = asset.to_json().unwrap();
         assert!(validate_asset_v2_json_str(&s).is_ok());
+        assert!(validate_asset_v2_json_value(&serde_json::from_str(&s).unwrap()).is_ok());
 
         let parsed: SiteAsset = serde_json::from_str(&s).unwrap();
         assert_eq!(parsed, asset);
@@ -535,10 +524,6 @@ mod tests {
         );
     }
 
-    // -----------------------------
-    // Tests for read_asset_json helper
-    // -----------------------------
-
     #[test]
     fn read_asset_json_success_reads_tree() {
         let asset = SiteAsset::new(Some(json!({"title":"t"})), vec![]);
@@ -595,7 +580,7 @@ mod tests {
 
     #[test]
     fn validate_meta_wrong_type() {
-        let bad = r#"{"schema":{"major":1,"minor":1},"meta":123,"ast":[]}"#;
+        let bad = r#"{"schema":{"major":2,"minor":0},"meta":123,"ast":[]}"#;
         let err = validate_asset_json_str(bad).unwrap_err();
         assert!(
             err.iter()
@@ -605,11 +590,11 @@ mod tests {
 
     #[test]
     fn validate_ast_wrong_type_or_missing() {
-        let bad1 = r#"{"schema":{"major":1,"minor":1}}"#;
+        let bad1 = r#"{"schema":{"major":2,"minor":0}}"#;
         let err1 = validate_asset_json_str(bad1).unwrap_err();
         assert!(err1.iter().any(|e| e.contains("missing or invalid 'ast'")));
 
-        let bad2 = r#"{"schema":{"major":1,"minor":1},"ast":{}}"#;
+        let bad2 = r#"{"schema":{"major":2,"minor":0},"ast":{}}"#;
         let err2 = validate_asset_json_str(bad2).unwrap_err();
         assert!(err2.iter().any(|e| e.contains("missing or invalid 'ast'")));
     }

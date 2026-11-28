@@ -18,50 +18,46 @@
 //! JSON block tree. Every node carries a `"t"` field (type discriminant).
 //! Block nodes appear at the top level; inline nodes nest inside `"children"`
 //! arrays of their parent block.
-//!
-//! # Node shapes
-//!
-//! See [`docs/ast-reference.md`](../docs/ast-reference.md) for the full
-//! mapping from Markdown syntax to AST node shapes.
 
 use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Tag, TagEnd};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::ops::Range;
 
-use crate::event_filter::{DirectiveTable, RichEvent};
+use crate::diagnostics::Diagnostic;
+use crate::event_filter::{DirectiveTable, ParsedAttrs, RichEvent, parse_info_and_attrs};
 
 // ---------------------------------------------------------------------------
-// Public entry point
+// Internal entry point
 // ---------------------------------------------------------------------------
 
-/// Convert a pulldown-cmark event stream into the MarkPlus AST (JSON array).
-///
-/// The AST is a flat-top `Vec<Value>` where each element is a block node.
-/// Block nodes may contain `children` arrays for inline content.
-/// Fenced code blocks (any info string) become `"fenced"` nodes — the
-/// renderer is responsible for deciding whether `name` means syntax-
-/// highlight, diagram, or plugin.
-pub fn build_ast(rich_events: Vec<RichEvent<'_>>, directives: DirectiveTable) -> Vec<Value> {
-    AstBuilder::new(rich_events, directives).build()
+/// Convert a transformed event stream + directive table into the MarkPlus AST (`Vec<Value>`).
+pub(crate) fn build_ast(
+    rich_events: Vec<RichEvent<'_>>,
+    directives: DirectiveTable,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<Value> {
+    AstBuilder::new(rich_events, directives, diagnostics).build()
 }
 
 // ---------------------------------------------------------------------------
 // Builder internals
 // ---------------------------------------------------------------------------
 
-/// One frame on the builder stack — each open block tag gets a frame.
+/// One frame on the builder stack — each open block/inline tag gets a frame.
 struct Frame {
     /// The AST node being assembled.
     node: Map<String, Value>,
-    /// Inline children being accumulated inside this frame.
+    /// Inline (or nested block) children being accumulated inside this frame.
     inline: Vec<Value>,
-    /// Raw text buffer used by code blocks / fenced blocks.
+    /// Raw text buffer used by code blocks / HTML blocks.
     text: String,
+    /// Document-relative byte span for this frame.
+    range: Range<usize>,
 }
 
 impl Frame {
     /// Create a new frame for a node with the given type tag.
-    fn new(t: &str, range: std::ops::Range<usize>) -> Self {
+    fn new(t: &str, range: Range<usize>) -> Self {
         let mut node = Map::new();
         node.insert("t".into(), Value::String(t.to_owned()));
         node.insert("range".into(), json!([range.start, range.end]));
@@ -69,6 +65,7 @@ impl Frame {
             node,
             inline: Vec::new(),
             text: String::new(),
+            range,
         }
     }
 
@@ -79,34 +76,28 @@ impl Frame {
     }
 }
 
-/// Stack-based builder that converts a pulldown-cmark event sequence into
-/// the MarkPlus nested JSON AST.
-///
-/// Each open tag pushes a [`Frame`] onto the stack; each close tag pops the
-/// frame, finalises the node, and either pushes it onto the parent frame's
-/// inline list or directly onto the top-level block list.
-struct AstBuilder<'a> {
+struct AstBuilder<'a, 'd> {
     events: std::vec::IntoIter<RichEvent<'a>>,
     directives: DirectiveTable,
-    /// Block-level output collected so far.
+    diagnostics: &'d mut Vec<Diagnostic>,
     blocks: Vec<Value>,
-    /// Stack of open block frames. The last entry is the innermost open tag.
     stack: Vec<Frame>,
-    /// State flag: inside a table head (for header vs body cell distinction).
     in_table_head: bool,
-    /// Accumulated table headers (filled during TableHead span).
     table_headers: Vec<Value>,
-    /// Accumulated rows being built.
     table_rows: Vec<Value>,
-    /// Current row cells being built.
     current_row: Vec<Value>,
 }
 
-impl<'a> AstBuilder<'a> {
-    fn new(events: Vec<RichEvent<'a>>, directives: DirectiveTable) -> Self {
+impl<'a, 'd> AstBuilder<'a, 'd> {
+    fn new(
+        events: Vec<RichEvent<'a>>,
+        directives: DirectiveTable,
+        diagnostics: &'d mut Vec<Diagnostic>,
+    ) -> Self {
         Self {
             events: events.into_iter(),
             directives,
+            diagnostics,
             blocks: Vec::new(),
             stack: Vec::new(),
             in_table_head: false,
@@ -123,37 +114,75 @@ impl<'a> AstBuilder<'a> {
         merge_directives(self.blocks, self.directives)
     }
 
-    fn handle(&mut self, rich_event: RichEvent<'_>) {
-        match rich_event {
-            RichEvent::Widget {
-                name,
-                text,
-                attrs,
-                range,
-            } => {
-                let mut node_attrs = Map::new();
-                for (k, v) in attrs {
+    fn in_inline_only_container(&self) -> bool {
+        self.stack.iter().any(|f| {
+            matches!(
+                f.node.get("t").and_then(Value::as_str),
+                Some(
+                    "heading"
+                        | "em"
+                        | "strong"
+                        | "del"
+                        | "sup"
+                        | "sub"
+                        | "link"
+                        | "image"
+                        | "widget"
+                        | "_cell"
+                        | "_def_title"
+                )
+            )
+        })
+    }
+
+    fn apply_attrs_to_top(&mut self, parsed: ParsedAttrs) {
+        if let Some(f) = self.stack.last_mut() {
+            if let Some(id) = parsed.id {
+                f.node.insert("id".into(), Value::String(id));
+            }
+            if !parsed.classes.is_empty() {
+                let mut classes = match f.node.remove("classes") {
+                    Some(Value::Array(existing)) => existing,
+                    _ => Vec::new(),
+                };
+                for c in parsed.classes {
+                    classes.push(Value::String(c));
+                }
+                f.node.insert("classes".into(), Value::Array(classes));
+            }
+            if !parsed.attrs.is_empty() {
+                let mut node_attrs = match f.node.remove("attrs") {
+                    Some(Value::Object(existing)) => existing,
+                    _ => Map::new(),
+                };
+                for (k, v) in parsed.attrs {
                     node_attrs.insert(k, v);
                 }
-                self.push_inline(json!({
-                    "t": "widget",
-                    "name": name,
-                    "text": text,
-                    "attrs": node_attrs,
-                    "range": [range.start, range.end]
-                }));
+                f.node.insert("attrs".into(), Value::Object(node_attrs));
             }
-            RichEvent::LinkImageAttrs(attrs) => {
-                if let Some(f) = self.stack.last_mut() {
-                    let mut node_attrs = match f.node.get("attrs") {
-                        Some(Value::Object(existing)) => existing.clone(),
-                        _ => Map::new(),
-                    };
-                    for (k, v) in attrs {
-                        node_attrs.insert(k, v);
-                    }
-                    f.node.insert("attrs".into(), Value::Object(node_attrs));
+        }
+    }
+
+    fn handle(&mut self, rich_event: RichEvent<'_>) {
+        match rich_event {
+            RichEvent::WidgetStart { name, attrs, range } => {
+                let mut f = Frame::new("widget", range);
+                f.node.insert("name".into(), json!(name));
+                attrs.apply_to_node(&mut f.node, true);
+                self.stack.push(f);
+            }
+            RichEvent::WidgetEnd => {
+                if let Some(mut f) = self.stack.pop() {
+                    f.node.insert(
+                        "children".into(),
+                        Value::Array(std::mem::take(&mut f.inline)),
+                    );
+                    let node = Value::Object(f.node);
+                    self.push_inline(node);
                 }
+            }
+            RichEvent::LinkImageAttrs(parsed) | RichEvent::HeadingAttrs(parsed) => {
+                self.apply_attrs_to_top(parsed);
             }
             RichEvent::Cmark(event, range) => match event {
                 // ── Block open tags ───────────────────────────────────────────
@@ -164,7 +193,7 @@ impl<'a> AstBuilder<'a> {
 
                 // ── Leaf events (no paired End) ───────────────────────────────
                 Event::Rule => {
-                    self.push_block(json!({"t": "hr", "range": [range.start, range.end]}))
+                    self.flush_block(json!({"t": "hr", "range": [range.start, range.end]}));
                 }
 
                 Event::TaskListMarker(checked) => {
@@ -186,14 +215,30 @@ impl<'a> AstBuilder<'a> {
                 }
 
                 Event::DisplayMath(t) => {
-                    // Display math appears at block level (between paragraphs)
-                    self.push_block(json!({"t": "math_block", "src": t.as_ref(), "range": [range.start, range.end]}));
+                    if self.in_inline_only_container() {
+                        self.diagnostics.push(Diagnostic::warning(
+                            "math.inline_fallback",
+                            "display math `$$...$$` inside inline context normalized to `math_inline`",
+                            Some([range.start, range.end]),
+                        ));
+                        self.push_inline(json!({
+                            "t": "math_inline",
+                            "src": t.as_ref(),
+                            "range": [range.start, range.end]
+                        }));
+                    } else {
+                        self.flush_block(json!({
+                            "t": "math_block",
+                            "src": t.as_ref(),
+                            "range": [range.start, range.end]
+                        }));
+                    }
                 }
 
                 Event::Html(t) | Event::InlineHtml(t) => {
                     let s = t.as_ref();
                     if self.stack.is_empty() {
-                        self.push_block(
+                        self.flush_block(
                             json!({"t": "raw_html", "html": s, "range": [range.start, range.end]}),
                         );
                     } else {
@@ -208,7 +253,9 @@ impl<'a> AstBuilder<'a> {
                 }
 
                 Event::SoftBreak => {
-                    self.push_inline(json!({"t": "soft_break", "range": [range.start, range.end]}));
+                    self.push_inline(
+                        json!({"t": "text", "text": "\n", "range": [range.start, range.end]}),
+                    );
                 }
 
                 Event::HardBreak => {
@@ -220,37 +267,18 @@ impl<'a> AstBuilder<'a> {
 
     // ── Stack operations ──────────────────────────────────────────────────
 
-    fn open(&mut self, tag: Tag<'_>, range: std::ops::Range<usize>) {
+    fn open(&mut self, tag: Tag<'_>, range: Range<usize>) {
         match tag {
-            Tag::Paragraph => self.stack.push(Frame::new("paragraph", range.clone())),
+            Tag::Paragraph => self.stack.push(Frame::new("paragraph", range)),
 
-            Tag::Heading {
-                level,
-                id,
-                classes,
-                attrs,
-            } => {
-                let mut f = Frame::new("heading", range.clone());
+            Tag::Heading { level, .. } => {
+                let mut f = Frame::new("heading", range);
                 f.node.insert("level".into(), json!(heading_level(level)));
-                if let Some(id) = id {
-                    f.node.insert("id".into(), json!(id.as_ref()));
-                }
-                if !classes.is_empty() {
-                    let cls: Vec<Value> = classes.iter().map(|c| json!(c.as_ref())).collect();
-                    f.node.insert("classes".into(), Value::Array(cls));
-                }
-                if !attrs.is_empty() {
-                    let mut m = Map::new();
-                    for (k, v) in &attrs {
-                        m.insert(k.as_ref().to_owned(), json!(v.as_deref()));
-                    }
-                    f.node.insert("attrs".into(), Value::Object(m));
-                }
                 self.stack.push(f);
             }
 
             Tag::BlockQuote(kind) => {
-                let mut f = Frame::new("blockquote", range.clone());
+                let mut f = Frame::new("blockquote", range);
                 if let Some(k) = kind {
                     f.node.insert("kind".into(), json!(blockquote_kind(k)));
                 }
@@ -258,28 +286,23 @@ impl<'a> AstBuilder<'a> {
             }
 
             Tag::CodeBlock(CodeBlockKind::Fenced(info)) => {
-                let (name, attrs) = parse_fence_info(info.as_ref());
-                let mut f = Frame::new("fenced", range.clone());
+                let (name, parsed) = parse_info_and_attrs(info.as_ref());
+                let mut f = Frame::new("fenced", range);
                 f.node.insert("name".into(), json!(name));
-                if !attrs.is_empty() {
-                    f.node.insert(
-                        "attrs".into(),
-                        Value::Object(attrs.into_iter().map(|(k, v)| (k, json!(v))).collect()),
-                    );
-                }
+                parsed.apply_to_node(&mut f.node, false);
                 self.stack.push(f);
             }
 
             Tag::CodeBlock(CodeBlockKind::Indented) => {
-                let mut f = Frame::new("fenced", range.clone());
+                let mut f = Frame::new("fenced", range);
                 f.node.insert("name".into(), json!(""));
                 self.stack.push(f);
             }
 
-            Tag::HtmlBlock => self.stack.push(Frame::new("html_block", range.clone())),
+            Tag::HtmlBlock => self.stack.push(Frame::new("html_block", range)),
 
             Tag::List(start) => {
-                let mut f = Frame::new("list", range.clone());
+                let mut f = Frame::new("list", range);
                 if let Some(n) = start {
                     f.node.insert("ordered".into(), json!(true));
                     f.node.insert("start".into(), json!(n));
@@ -289,17 +312,16 @@ impl<'a> AstBuilder<'a> {
                 self.stack.push(f);
             }
 
-            Tag::Item => self.stack.push(Frame::new("list_item", range.clone())),
+            Tag::Item => self.stack.push(Frame::new("list_item", range)),
 
             Tag::FootnoteDefinition(label) => {
-                let f =
-                    Frame::new("footnote_def", range.clone()).with("label", json!(label.as_ref()));
+                let f = Frame::new("footnote_def", range).with("label", json!(label.as_ref()));
                 self.stack.push(f);
             }
 
             Tag::Table(alignments) => {
                 let aligns: Vec<Value> = alignments.iter().map(|a| json!(col_align(*a))).collect();
-                let mut f = Frame::new("table", range.clone());
+                let mut f = Frame::new("table", range);
                 f.node.insert("align".into(), Value::Array(aligns));
                 self.table_headers.clear();
                 self.table_rows.clear();
@@ -311,26 +333,22 @@ impl<'a> AstBuilder<'a> {
             Tag::TableRow => {
                 self.current_row.clear();
             }
-            Tag::TableCell => self.stack.push(Frame::new("_cell", range.clone())),
+            Tag::TableCell => self.stack.push(Frame::new("_cell", range)),
 
-            Tag::DefinitionList => self
-                .stack
-                .push(Frame::new("definition_list", range.clone())),
-            Tag::DefinitionListTitle => self.stack.push(Frame::new("_def_title", range.clone())),
-            Tag::DefinitionListDefinition => {
-                self.stack.push(Frame::new("_def_body", range.clone()))
-            }
+            Tag::DefinitionList => self.stack.push(Frame::new("definition_list", range)),
+            Tag::DefinitionListTitle => self.stack.push(Frame::new("_def_title", range)),
+            Tag::DefinitionListDefinition => self.stack.push(Frame::new("_def_body", range)),
 
-            Tag::Emphasis => self.stack.push(Frame::new("em", range.clone())),
-            Tag::Strong => self.stack.push(Frame::new("strong", range.clone())),
-            Tag::Strikethrough => self.stack.push(Frame::new("del", range.clone())),
-            Tag::Superscript => self.stack.push(Frame::new("sup", range.clone())),
-            Tag::Subscript => self.stack.push(Frame::new("sub", range.clone())),
+            Tag::Emphasis => self.stack.push(Frame::new("em", range)),
+            Tag::Strong => self.stack.push(Frame::new("strong", range)),
+            Tag::Strikethrough => self.stack.push(Frame::new("del", range)),
+            Tag::Superscript => self.stack.push(Frame::new("sup", range)),
+            Tag::Subscript => self.stack.push(Frame::new("sub", range)),
 
             Tag::Link {
                 dest_url, title, ..
             } => {
-                let f = Frame::new("link", range.clone())
+                let f = Frame::new("link", range)
                     .with("href", json!(dest_url.as_ref()))
                     .with("title", json!(title.as_ref()));
                 self.stack.push(f);
@@ -339,7 +357,7 @@ impl<'a> AstBuilder<'a> {
             Tag::Image {
                 dest_url, title, ..
             } => {
-                let f = Frame::new("image", range.clone())
+                let f = Frame::new("image", range)
                     .with("src", json!(dest_url.as_ref()))
                     .with("title", json!(title.as_ref()));
                 self.stack.push(f);
@@ -347,6 +365,31 @@ impl<'a> AstBuilder<'a> {
 
             Tag::MetadataBlock(_) => {} // handled in event_filter before reaching here
         }
+    }
+
+    fn flush_paragraph_run(&mut self, run: Vec<Value>, fallback: &Range<usize>) {
+        if run.is_empty() {
+            return;
+        }
+        let start = run
+            .first()
+            .and_then(|n| n.get("range"))
+            .and_then(|r| r.as_array())
+            .and_then(|a| a.first())
+            .and_then(Value::as_u64)
+            .unwrap_or(fallback.start as u64);
+        let end = run
+            .last()
+            .and_then(|n| n.get("range"))
+            .and_then(|r| r.as_array())
+            .and_then(|a| a.get(1))
+            .and_then(Value::as_u64)
+            .unwrap_or(fallback.end as u64);
+        self.flush_block(json!({
+            "t": "paragraph",
+            "range": [start, end],
+            "children": run
+        }));
     }
 
     fn close(&mut self, end: TagEnd) {
@@ -380,8 +423,32 @@ impl<'a> AstBuilder<'a> {
             }
 
             // ── Block span closes: pop frame, flush to parent or top ──────
-            TagEnd::Paragraph
-            | TagEnd::Heading(_)
+            TagEnd::Paragraph => {
+                if let Some(mut f) = self.stack.pop() {
+                    let children = std::mem::take(&mut f.inline);
+                    let has_math_block = children
+                        .iter()
+                        .any(|c| c.get("t").and_then(Value::as_str) == Some("math_block"));
+                    if !has_math_block {
+                        f.node.insert("children".into(), Value::Array(children));
+                        let node = Value::Object(f.node);
+                        self.flush_block(node);
+                    } else {
+                        let mut inline_run: Vec<Value> = Vec::new();
+                        for child in children {
+                            if child.get("t").and_then(Value::as_str) == Some("math_block") {
+                                self.flush_paragraph_run(std::mem::take(&mut inline_run), &f.range);
+                                self.flush_block(child);
+                            } else {
+                                inline_run.push(child);
+                            }
+                        }
+                        self.flush_paragraph_run(inline_run, &f.range);
+                    }
+                }
+            }
+
+            TagEnd::Heading(_)
             | TagEnd::BlockQuote(_)
             | TagEnd::Item
             | TagEnd::FootnoteDefinition => {
@@ -403,6 +470,15 @@ impl<'a> AstBuilder<'a> {
 
             TagEnd::HtmlBlock => {
                 if let Some(mut f) = self.stack.pop() {
+                    if f.text.trim_start().starts_with("<!--")
+                        && let Some(pos) = self.directives.iter().position(|(start_byte, _)| {
+                            *start_byte >= f.range.start && *start_byte < f.range.end
+                        })
+                    {
+                        let (_, directive_node) = self.directives.remove(pos);
+                        self.flush_block(directive_node);
+                        return;
+                    }
                     f.node.insert("html".into(), json!(f.text));
                     let node = Value::Object(f.node);
                     self.flush_block(node);
@@ -466,12 +542,25 @@ impl<'a> AstBuilder<'a> {
                         Value::Array(std::mem::take(&mut f.inline)),
                     );
                     let node = Value::Object(f.node);
-                    // Append as child of enclosing definition_list
                     self.push_inline(node);
                 }
             }
             TagEnd::DefinitionList => {
                 if let Some(mut f) = self.stack.pop() {
+                    // pulldown-cmark extends a definition list's range over a following
+                    // paragraph it looked ahead into; end the list at its last item instead.
+                    if let Some(last_end) = f
+                        .inline
+                        .last()
+                        .and_then(|n| n.get("range"))
+                        .and_then(|r| r.get(1))
+                        .and_then(Value::as_u64)
+                        && (last_end as usize) < f.range.end
+                    {
+                        f.range.end = last_end as usize;
+                        f.node
+                            .insert("range".into(), json!([f.range.start, f.range.end]));
+                    }
                     f.node
                         .insert("items".into(), Value::Array(std::mem::take(&mut f.inline)));
                     let node = Value::Object(f.node);
@@ -490,20 +579,26 @@ impl<'a> AstBuilder<'a> {
         // Fenced/html_block frames accumulate raw text, not inline children.
         if let Some(f) = self.stack.last_mut() {
             match f.node.get("t").and_then(|v| v.as_str()) {
-                Some("fenced") | Some("html_block") => {
-                    // raw text accumulation
+                Some("fenced") => {
                     if let Value::Object(ref obj) = node
                         && let Some(Value::String(s)) = obj.get("text")
                     {
                         f.text.push_str(s);
                         return;
                     }
-                    // SoftBreak/HardBreak inside fenced → newline in raw
                     if let Value::Object(ref obj) = node
                         && let Some(Value::String(t)) = obj.get("t")
-                        && (t == "soft_break" || t == "hard_break")
+                        && t == "hard_break"
                     {
                         f.text.push('\n');
+                        return;
+                    }
+                }
+                Some("html_block") => {
+                    if let Value::Object(ref obj) = node
+                        && let Some(Value::String(s)) = obj.get("html").or_else(|| obj.get("text"))
+                    {
+                        f.text.push_str(s);
                         return;
                     }
                 }
@@ -524,20 +619,12 @@ impl<'a> AstBuilder<'a> {
             self.blocks.push(node);
         }
     }
-
-    /// Push a leaf block node directly onto the top-level block list,
-    /// bypassing the stack. Used for `hr`, `math_block`, and raw HTML blocks
-    /// that appear at document root.
-    fn push_block(&mut self, node: Value) {
-        self.blocks.push(node);
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Convert a pulldown-cmark [`HeadingLevel`] to a plain integer (1–6).
 fn heading_level(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
@@ -549,7 +636,6 @@ fn heading_level(level: HeadingLevel) -> u8 {
     }
 }
 
-/// Map a GFM [`BlockQuoteKind`] alert type to its string tag.
 fn blockquote_kind(k: BlockQuoteKind) -> &'static str {
     match k {
         BlockQuoteKind::Note => "note",
@@ -560,7 +646,6 @@ fn blockquote_kind(k: BlockQuoteKind) -> &'static str {
     }
 }
 
-/// Map a pulldown-cmark [`Alignment`] to its CSS-style string name.
 fn col_align(a: Alignment) -> &'static str {
     match a {
         Alignment::Left => "left",
@@ -570,33 +655,10 @@ fn col_align(a: Alignment) -> &'static str {
     }
 }
 
-/// Parse a fenced info string into `(name, attrs)`.
-///
-/// Format: `<name> [key=value|key="quoted value"|flag]*`
-///
-/// The **first** whitespace-separated token is the name (e.g. the language
-/// or plugin identifier). The remaining tokens are attributes.
-pub fn parse_fence_info(info: &str) -> (String, HashMap<String, Value>) {
-    let info = info.trim();
-    let (name, mut rest) = match info.split_once(char::is_whitespace) {
-        Some((n, r)) => (n, r.trim()),
-        None => (info, ""),
-    };
-
-    if rest.starts_with('{') && rest.ends_with('}') {
-        rest = rest[1..rest.len() - 1].trim();
-    }
-
-    let tokens = crate::event_filter::tokenize_attrs(rest);
-    let mut attrs = HashMap::new();
-    for token in tokens {
-        if let Some((k, v)) = token.split_once('=') {
-            attrs.insert(k.to_owned(), json!(v));
-        } else {
-            attrs.insert(token, json!(true));
-        }
-    }
-    (name.to_owned(), attrs)
+#[cfg(test)]
+pub(crate) fn parse_fence_info(info: &str) -> (String, std::collections::HashMap<String, Value>) {
+    let (name, parsed) = parse_info_and_attrs(info);
+    (name, parsed.attrs.into_iter().collect())
 }
 
 fn merge_directives(mut blocks: Vec<Value>, directives: DirectiveTable) -> Vec<Value> {

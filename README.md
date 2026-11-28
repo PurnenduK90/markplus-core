@@ -9,7 +9,7 @@
 A universal, high-performance Markdown → AST compiler written in Rust by **[Cadiora](https://cadiora.com)**.
 
 `markplus_core` parses Markdown (with optional YAML frontmatter) into a
-**structured, versioned JSON AST**. It does not render HTML or Typst —
+**structured, versioned JSON AST (`v2.0`)**. It does not render HTML or Typst —
 rendering is the responsibility of a downstream crate or plugin that consumes
 the AST. This keeps the parser lean and completely independent of any output
 target.
@@ -21,14 +21,14 @@ target.
 | Feature | Detail |
 |---|---|
 | **Platform sovereign** | Compiles to native (Tauri, CLI) and WebAssembly (browser/PWA) from one codebase |
-| **Versioned AST** | JSON output carries a `schema` version so renderers can detect incompatible shapes |
+| **Versioned AST** | JSON output carries `{ "major": 2, "minor": 0 }` so renderers can detect incompatible shapes |
 | **Frontmatter** | YAML frontmatter extracted and serialised to JSON (works natively and on Wasm) |
 | **All pulldown-cmark extensions** | Tables, footnotes, strikethrough, task lists, math, GFM alerts, definition lists, superscript/subscript |
 | **Data File Parsers** | Parse `.csv`, `.json`, and `.yaml` directly into Markdown Table/Definition List AST nodes |
 | **Media File Parsers** | Parse Source Code and Mermaid (`.mmd`) files into Fenced Code Block AST nodes |
-| **Fenced block attrs** | `` ```python execute=true linenos `` → `{ "name": "python", "attrs": {...} }` |
-| **Extended links/images** | `[text](url){key=value}` and `![alt](src){width=480}` |
-| **Inline widgets** | `:[text]{tooltip text="Local oscillator"}` for custom inline extensions |
+| **Unified attributes** | Consistent `{ #id .class key=val }` across headings, fenced blocks, directives, widgets, links, and images |
+| **Container directives** | `:::name` / `::::name` blocks always parsed recursively into `children` |
+| **Inline widgets** | `:[**text**]{tooltip text="Local oscillator"}` with rich inline `children` |
 | **Formal JSON Validation** | Built-in strict JSON validation for `SiteAsset` structure |
 
 ---
@@ -43,8 +43,8 @@ markplus_core/
 │   └── ast-reference.md  ← Markdown → AST node reference
 └── src/
     ├── lib.rs            ← Public API (native + Wasm exports)
-    ├── config.rs         ← Parser options / FrontmatterMode
-    ├── event_filter.rs   ← Frontmatter stripper, passes events through
+    ├── config.rs         ← Parser options
+    ├── event_filter.rs   ← Frontmatter, directive prepass, unified inline/attr transforms
     ├── ast.rs            ← Stack-based AST builder
     ├── yaml.rs           ← YAML file parser (and frontmatter engine)
     ├── json.rs           ← SiteAsset wire format & validation / JSON parser
@@ -71,11 +71,14 @@ The command-line interface for `markplus_core` is provided by the `markplus` cra
 ### Rust library
 
 ```rust
-use markplus_core::{parse_document, parse_body};
+use markplus_core::{parse_document, parse_document_with_diagnostics, parse_body};
 
 // Full document with frontmatter
 let asset = parse_document(raw_md)?;
 let json  = asset.to_json()?;      // write to note.json
+
+// With non-fatal parser diagnostics (e.g. unclosed directives/widgets)
+let output = parse_document_with_diagnostics(raw_md)?;
 
 // Pre-stripped body only
 let ast = parse_body(body_str);
@@ -103,7 +106,7 @@ const site = JSON.parse(get_document_json(rawMarkdown));
 
 ```json
 {
-  "schema": 1,
+  "schema": { "major": 2, "minor": 0 },
   "meta": {
     "title": "RFSoC Mixer Design Notes",
     "tags": ["rfsoc", "dsp"],
@@ -111,7 +114,7 @@ const site = JSON.parse(get_document_json(rawMarkdown));
   },
   "ast": [
     { "t": "heading", "level": 1, "children": [{ "t": "text", "text": "High Frequency Core" }] },
-    { "t": "fenced",  "name": "simby", "attrs": {}, "raw": "[RFSoC] ──► [Filter]" }
+    { "t": "fenced",  "name": "simby", "raw": "[RFSoC] ──► [Filter]" }
   ]
 }
 ```
@@ -122,7 +125,7 @@ See [`docs/ast-reference.md`](docs/ast-reference.md) for the full AST node schem
 
 ## Schema
 
-The file [`schema/markplus-ast.v1.2.schema.json`](schema/markplus-ast.v1.2.schema.json)
+The file [`schema/markplus-ast.v2.0.schema.json`](schema/markplus-ast.v2.0.schema.json)
 is a **JSON Schema 2020-12** document that formally defines every node type in the AST.
 
 It is the **source of truth** for both `markplus_core` (producer) and all downstream
@@ -138,7 +141,7 @@ mpc core note.md | python -c "
 import sys, json
 from jsonschema import validate
 ast = json.loads(sys.stdin.read())
-schema = json.load(open('schema/markplus-ast.v1.2.schema.json'))
+schema = json.load(open('schema/markplus-ast.v2.0.schema.json'))
 validate(instance=ast, schema=schema)
 print('valid')
 "
@@ -152,5 +155,5 @@ See [`schema/CHANGELOG.md`](schema/CHANGELOG.md) for the schema versioning polic
 
 - [`docs/usage.md`](docs/usage.md) — detailed API and CLI usage
 - [`docs/ast-reference.md`](docs/ast-reference.md) — every Markdown construct mapped to its AST node
-- [`schema/markplus-ast.v1.2.schema.json`](schema/markplus-ast.v1.2.schema.json) — formal JSON Schema (machine-readable)
+- [`schema/markplus-ast.v2.0.schema.json`](schema/markplus-ast.v2.0.schema.json) — formal JSON Schema (machine-readable)
 - [`schema/CHANGELOG.md`](schema/CHANGELOG.md) — schema versioning history and breaking-change policy
