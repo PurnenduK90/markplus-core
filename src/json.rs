@@ -1,11 +1,11 @@
 //    Copyright [2026] [Purnendu Kumar]
-
+//
 //    Licensed under the Apache License, Version 2.0 (the "License");
 //    you may not use this file except in compliance with the License.
 //    You may obtain a copy of the License at
-
+//
 //        http://www.apache.org/licenses/LICENSE-2.0
-
+//
 //    Unless required by applicable law or agreed to in writing, software
 //    distributed under the License is distributed on an "AS IS" BASIS,
 //    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -16,17 +16,18 @@
 //!
 //! [`SiteAsset`] is the top-level output of [`crate::parse_document`].
 //! It contains:
-//! - `schema` — integer version so renderers can detect breaking changes.
+//! - `schema` — major/minor version so renderers can detect breaking changes.
 //! - `meta` — parsed YAML frontmatter as a JSON value tree (native only).
 //! - `ast` — array of MarkPlus block nodes (see [`crate::ast`]).
+//! - `plugin_data` — optional document-level post-parse plugin enrichment map.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 // ---------------------------------------------------------------------------
 // Wire format: note_XXXX.json
 //
-//  { "schema": 1, "meta": {...}, "ast": [...] }
+//  { "schema": { "major": 2, "minor": 0 }, "meta": {...}, "ast": [...], "plugin_data": {...} }
 //
 //  Web client fetches this once per page.
 //  - "meta" is displayed immediately (title, date, tags).
@@ -50,12 +51,19 @@ pub struct SiteAsset {
     pub meta: Option<Value>,
     /// MarkPlus AST — array of block nodes.
     pub ast: Vec<Value>,
+    /// Optional document-level post-parse CorePlugin enrichment map (v2.0+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_data: Option<Map<String, Value>>,
 }
 
 impl SiteAsset {
-    /// Current wire-format schema version for serialized site assets.
+    /// Current parser wire-format schema version for serialized site assets.
     pub const SCHEMA_MAJOR: u32 = 1;
     pub const SCHEMA_MINOR: u32 = 2;
+
+    /// Next-generation AST v2.0 wire-format schema version.
+    pub const SCHEMA_V2_MAJOR: u32 = 2;
+    pub const SCHEMA_V2_MINOR: u32 = 0;
 
     /// Build a site asset from optional frontmatter metadata and AST blocks.
     pub fn new(meta: Option<Value>, ast: Vec<Value>) -> Self {
@@ -66,7 +74,31 @@ impl SiteAsset {
             },
             meta,
             ast,
+            plugin_data: None,
         }
+    }
+
+    /// Build a v2.0 site asset with optional frontmatter metadata, AST blocks, and plugin data.
+    pub fn new_v2(
+        meta: Option<Value>,
+        ast: Vec<Value>,
+        plugin_data: Option<Map<String, Value>>,
+    ) -> Self {
+        Self {
+            schema: SchemaVersion {
+                major: Self::SCHEMA_V2_MAJOR,
+                minor: Self::SCHEMA_V2_MINOR,
+            },
+            meta,
+            ast,
+            plugin_data,
+        }
+    }
+
+    /// Attach or replace document-level plugin enrichment data.
+    pub fn with_plugin_data(mut self, plugin_data: Map<String, Value>) -> Self {
+        self.plugin_data = Some(plugin_data);
+        self
     }
 
     /// Serialize to compact JSON (wire format).
@@ -84,12 +116,11 @@ impl SiteAsset {
 // JSON validation helpers (native only, lightweight)
 // ---------------------------------------------------------------------------
 
-/// Validate a parsed JSON `Value` representing a SiteAsset wire format.
-///
-/// Extracted validator that operates on an existing `Value` to avoid
-/// duplicate parsing when callers already have the JSON tree.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn validate_asset_json_value(v: &serde_json::Value) -> Result<(), Vec<String>> {
+fn validate_asset_with_expected_major(
+    v: &serde_json::Value,
+    expected_major: u32,
+) -> Result<(), Vec<String>> {
     let mut errs: Vec<String> = Vec::new();
 
     if !v.is_object() {
@@ -102,11 +133,10 @@ pub fn validate_asset_json_value(v: &serde_json::Value) -> Result<(), Vec<String
         Some(Value::Object(sv)) => {
             let major = sv.get("major").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let _minor = sv.get("minor").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if major != SiteAsset::SCHEMA_MAJOR {
+            if major != expected_major {
                 errs.push(format!(
                     "unexpected schema major version: {} (expected {})",
-                    major,
-                    SiteAsset::SCHEMA_MAJOR
+                    major, expected_major
                 ));
             }
         }
@@ -127,16 +157,39 @@ pub fn validate_asset_json_value(v: &serde_json::Value) -> Result<(), Vec<String
         _ => errs.push("missing or invalid 'ast' field (array)".into()),
     }
 
+    // plugin_data
+    if let Some(plugin_data) = obj.get("plugin_data")
+        && !(plugin_data.is_object() || plugin_data.is_null())
+    {
+        errs.push("'plugin_data' must be an object or null".into());
+    }
+
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
-/// Lightweight validation of the SiteAsset JSON string.
+/// Validate a parsed JSON `Value` representing a v1.x SiteAsset wire format.
+///
+/// Extracted validator that operates on an existing `Value` to avoid
+/// duplicate parsing when callers already have the JSON tree.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_asset_json_value(v: &serde_json::Value) -> Result<(), Vec<String>> {
+    validate_asset_with_expected_major(v, SiteAsset::SCHEMA_MAJOR)
+}
+
+/// Validate a parsed JSON `Value` representing a v2.0 SiteAsset wire format.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_asset_v2_json_value(v: &serde_json::Value) -> Result<(), Vec<String>> {
+    validate_asset_with_expected_major(v, SiteAsset::SCHEMA_V2_MAJOR)
+}
+
+/// Lightweight validation of the v1.x SiteAsset JSON string.
 ///
 /// This validates the top-level wire format expected by markplus_core:
 /// - top-level object
-/// - integer `schema` field equal to SiteAsset::SCHEMA_VERSION
+/// - `schema` field with `major` equal to `SiteAsset::SCHEMA_MAJOR`
 /// - optional `meta` (object or null)
 /// - required `ast` array
+/// - optional `plugin_data` (object or null)
 ///
 /// Returns Ok(()) when the basic shape is correct, or Err(vec![...]) with
 /// human-readable error messages when invalid.
@@ -149,12 +202,30 @@ pub fn validate_asset_json_str(s: &str) -> Result<(), Vec<String>> {
     validate_asset_json_value(&v)
 }
 
+/// Lightweight validation of a v2.0 SiteAsset JSON string.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_asset_v2_json_str(s: &str) -> Result<(), Vec<String>> {
+    let v: serde_json::Value = match serde_json::from_str(s) {
+        Ok(v) => v,
+        Err(e) => return Err(vec![format!("invalid JSON: {}", e)]),
+    };
+    validate_asset_v2_json_value(&v)
+}
+
 /// Read a JSON file from `path`, validate it with the lightweight checker,
 /// and deserialize into a [`SiteAsset`]. Returns Err(String) on any failure.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_and_validate_asset(path: &std::path::Path) -> Result<SiteAsset, String> {
     let v = read_asset_json(path)?;
     validate_asset_json_value(&v).map_err(|errs| errs.join("; "))?;
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// Read a v2.0 JSON file from `path`, validate it, and deserialize into [`SiteAsset`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_and_validate_asset_v2(path: &std::path::Path) -> Result<SiteAsset, String> {
+    let v = read_asset_json(path)?;
+    validate_asset_v2_json_value(&v).map_err(|errs| errs.join("; "))?;
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
@@ -321,6 +392,95 @@ mod tests {
         let syntactically_bad = "{ not json ";
         let err2 = validate_asset_json_str(syntactically_bad).unwrap_err();
         assert!(err2.iter().any(|e| e.contains("invalid JSON")));
+    }
+
+    #[test]
+    fn site_asset_v2_roundtrip_with_plugin_data() {
+        let mut pdata = Map::new();
+        pdata.insert(
+            "toc".into(),
+            json!([{ "level": 1, "text": "Intro", "id": "intro" }]),
+        );
+        let asset =
+            SiteAsset::new_v2(Some(json!({ "title": "v2" })), vec![], None).with_plugin_data(pdata);
+        assert_eq!(asset.schema.major, 2);
+        assert_eq!(asset.schema.minor, 0);
+
+        let s = asset.to_json().unwrap();
+        assert!(validate_asset_v2_json_str(&s).is_ok());
+
+        let parsed: SiteAsset = serde_json::from_str(&s).unwrap();
+        assert_eq!(parsed, asset);
+        assert_eq!(parsed.plugin_data.unwrap()["toc"][0]["id"], "intro");
+    }
+
+    #[test]
+    fn validate_v2_rejects_invalid_inputs() {
+        let bad_plugin = r#"{"schema":{"major":2,"minor":0},"ast":[],"plugin_data":123}"#;
+        let err = validate_asset_v2_json_str(bad_plugin).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|e| e.contains("'plugin_data' must be an object or null"))
+        );
+
+        let bad_syntax = "{ bad json";
+        let err_syntax = validate_asset_v2_json_str(bad_syntax).unwrap_err();
+        assert!(err_syntax.iter().any(|e| e.contains("invalid JSON")));
+
+        let wrong_major = r#"{"schema":{"major":1,"minor":2},"ast":[]}"#;
+        let err_major = validate_asset_v2_json_str(wrong_major).unwrap_err();
+        assert!(
+            err_major
+                .iter()
+                .any(|e| e.contains("unexpected schema major version: 1 (expected 2)"))
+        );
+    }
+
+    #[test]
+    fn read_and_validate_asset_v2_roundtrip_and_errors() {
+        let mut pdata = Map::new();
+        pdata.insert("word_count".into(), json!(42));
+        let asset = SiteAsset::new_v2(Some(json!({ "title": "v2 file" })), vec![], Some(pdata));
+        let s = asset.to_json_pretty().unwrap();
+
+        let mut path = std::env::temp_dir();
+        path.push("markplus_core_test_asset_v2.json");
+        fs::write(&path, &s).expect("write failed");
+
+        let got = read_and_validate_asset_v2(&path).expect("v2 read/validate failed");
+        assert_eq!(got, asset);
+        let _ = fs::remove_file(&path);
+
+        let mut missing = std::env::temp_dir();
+        missing.push("markplus_core_nonexistent_v2_999.json");
+        assert!(read_and_validate_asset_v2(&missing).is_err());
+    }
+
+    #[test]
+    fn parse_and_read_json_data_to_ast_all_shapes() {
+        let arr_json = r#"[{"name":"gain","val":12},{"name":"loss"}]"#;
+        let tbl = parse_json_data_to_ast(arr_json).unwrap();
+        assert_eq!(tbl[0]["t"], "table");
+        assert_eq!(tbl[0]["rows"][1][1]["children"][0]["text"], "");
+
+        let obj_json = r#"{"host":"localhost","port":8080}"#;
+        let dl = parse_json_data_to_ast(obj_json).unwrap();
+        assert_eq!(dl[0]["t"], "definition_list");
+        assert_eq!(dl[0]["items"].as_array().unwrap().len(), 4);
+
+        let prim_json = r#"[1, 2, 3]"#;
+        let fenced = parse_json_data_to_ast(prim_json).unwrap();
+        assert_eq!(fenced[0]["t"], "fenced");
+        assert_eq!(fenced[0]["name"], "json");
+
+        let mut path = std::env::temp_dir();
+        path.push("markplus_core_test_data_json.json");
+        fs::write(&path, obj_json).expect("write failed");
+        let from_file = read_json_data_as_ast(&path).unwrap();
+        assert_eq!(from_file[0]["t"], "definition_list");
+        let _ = fs::remove_file(&path);
+
+        assert!(parse_json_data_to_ast("{ bad").is_err());
     }
 
     #[test]

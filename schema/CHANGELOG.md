@@ -7,9 +7,17 @@ validators which version of this schema to use.
 
 ---
 
-## v1.2 — 2026-07-16
+## v2.0 — 2026-11-28
 
-**Current version.**
+- **Fixed, plugin-independent schema:** Kept `fenced` for raw-payload blocks and kept `children` required on every `directive`, ensuring identical parsing across all machines regardless of installed plugins.
+- **Added plugin enrichment slots:** Added optional generic `data` (`object`) on `fenced`, `directive`, and `widget` nodes, plus optional top-level `plugin_data` (`object`) on `SiteAsset`.
+- **Upgraded `widget` node:** Replaced plain `text: string` with `children: InlineNode[]` so inline widgets (`:[...]{...}`) support nested inline formatting.
+- **Expanded `AttrsMap`:** Attribute values now allow `string | number | boolean | string[]`.
+- **Unified extensible attributes:** Added optional `id` (`string`) and `classes` (`string[]`) to `fenced`, `directive`, `widget`, `link`, and `image` (matching `heading`).
+
+---
+
+## v1.2 — 2026-07-16
 
 - Added `directive` block node for custom block extensions (`:::name {key=val}` syntax).
 - Removed `soft_break` inline node (soft breaks are now safely coalesced into `text` nodes).
@@ -47,7 +55,7 @@ Includes:
 ## What counts as a breaking change (bumps `schema` version)
 
 - Renaming a `t` field value
-- Removing a required field from an existing node type
+- Removing or renaming a required field from an existing node type
 - Changing the type of an existing field
 - Removing a node type entirely
 
@@ -57,3 +65,4 @@ Includes:
 - Adding a new node type to `BlockNode` or `InlineNode`
 - Adding new enum values to `blockquote.kind`
 - Changes to `meta` (frontmatter is unstructured by design)
+- Contents inside generic `data` / `plugin_data` objects

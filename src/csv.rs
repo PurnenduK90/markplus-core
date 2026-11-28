@@ -216,9 +216,11 @@ mod tests {
     #[test]
     fn csv_with_header_and_slice_cols() {
         let csv = "Name,Value,Unit\nGain,12,dB\nLoss,3,dB\n";
-        let mut opts = CsvReadOptions::default();
-        opts.header = true;
-        opts.col_range = Some((2, 3));
+        let opts = CsvReadOptions {
+            header: true,
+            col_range: Some((2, 3)),
+            ..Default::default()
+        };
         let v = parse_csv_to_table_ast_str(csv, &opts).expect("parse failed");
         assert_eq!(v["headers"].as_array().unwrap().len(), 2);
         let rows = v["rows"].as_array().unwrap();
@@ -247,8 +249,10 @@ mod tests {
     #[test]
     fn start_line_zero_errors() {
         let csv = "a,b\n1,2\n";
-        let mut opts = CsvReadOptions::default();
-        opts.start_line = 0;
+        let opts = CsvReadOptions {
+            start_line: 0,
+            ..Default::default()
+        };
         let res = parse_csv_to_table_ast_str(csv, &opts);
         assert!(res.is_err());
         assert!(res.err().unwrap().contains("start_line must be >= 1"));
@@ -257,9 +261,11 @@ mod tests {
     #[test]
     fn header_line_out_of_range_errors() {
         let csv = "a,b\n1,2\n";
-        let mut opts = CsvReadOptions::default();
-        opts.header = true;
-        opts.header_line = Some(10);
+        let opts = CsvReadOptions {
+            header: true,
+            header_line: Some(10),
+            ..Default::default()
+        };
         let res = parse_csv_to_table_ast_str(csv, &opts);
         assert!(res.is_err());
         assert!(res.err().unwrap().contains("header_line out of range"));
@@ -268,10 +274,12 @@ mod tests {
     #[test]
     fn header_line_not_available_after_start_errors() {
         let csv = "h1,h2\na,1\nb,2\n";
-        let mut opts = CsvReadOptions::default();
-        opts.header = true;
-        opts.start_line = 2; // skips header
-        opts.header_line = Some(1);
+        let opts = CsvReadOptions {
+            header: true,
+            start_line: 2, // skips header
+            header_line: Some(1),
+            ..Default::default()
+        };
         let res = parse_csv_to_table_ast_str(csv, &opts);
         assert!(res.is_err());
         // parser returns "header_line out of range" in this scenario
@@ -281,8 +289,10 @@ mod tests {
     #[test]
     fn invalid_col_range_errors() {
         let csv = "a,b\n1,2\n";
-        let mut opts = CsvReadOptions::default();
-        opts.col_range = Some((2, 1));
+        let opts = CsvReadOptions {
+            col_range: Some((2, 1)),
+            ..Default::default()
+        };
         let res = parse_csv_to_table_ast_str(csv, &opts);
         assert!(res.is_err());
         assert!(res.err().unwrap().contains("invalid col_range"));
@@ -291,8 +301,10 @@ mod tests {
     #[test]
     fn row_range_filters_rows() {
         let csv = "a,b,c\n1,2,3\n4,5,6\n7,8,9\n";
-        let mut opts = CsvReadOptions::default();
-        opts.row_range = Some((2, 3)); // include only lines 2 and 3
+        let opts = CsvReadOptions {
+            row_range: Some((2, 3)), // include only lines 2 and 3
+            ..Default::default()
+        };
         let v = parse_csv_to_table_ast_str(csv, &opts).expect("parse failed");
         let rows = v["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
@@ -302,8 +314,10 @@ mod tests {
     #[test]
     fn padding_short_rows_produces_empty_cells() {
         let csv = "a,b,c\n1,2\n3,4,5\n";
-        let mut opts = CsvReadOptions::default();
-        opts.row_range = None;
+        let opts = CsvReadOptions {
+            row_range: None,
+            ..Default::default()
+        };
         // flexible parser allows uneven records; padding logic will pad shorter rows
         let v = parse_csv_to_table_ast_str(csv, &opts).expect("parse failed");
         let rows = v["rows"].as_array().unwrap();
@@ -316,8 +330,10 @@ mod tests {
     #[test]
     fn custom_delimiter_parses_semicolon() {
         let csv = "a;b;c\n1;2;3\n";
-        let mut opts = CsvReadOptions::default();
-        opts.delimiter = b';';
+        let opts = CsvReadOptions {
+            delimiter: b';',
+            ..Default::default()
+        };
         let v = parse_csv_to_table_ast_str(csv, &opts).expect("parse failed");
         let rows = v["rows"].as_array().unwrap();
         // first row is header-like row when header=false

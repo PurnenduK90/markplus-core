@@ -360,7 +360,7 @@ impl<'a> AstBuilder<'a> {
                 if let Some(mut f) = self.stack.pop() {
                     f.node.insert(
                         "children".into(),
-                        Value::Array(f.inline.drain(..).collect()),
+                        Value::Array(std::mem::take(&mut f.inline)),
                     );
                     let node = Value::Object(f.node);
                     self.push_inline(node);
@@ -372,7 +372,7 @@ impl<'a> AstBuilder<'a> {
                     // For image, inline children are the alt text
                     f.node.insert(
                         "children".into(),
-                        Value::Array(f.inline.drain(..).collect()),
+                        Value::Array(std::mem::take(&mut f.inline)),
                     );
                     let node = Value::Object(f.node);
                     self.push_inline(node);
@@ -386,7 +386,7 @@ impl<'a> AstBuilder<'a> {
             | TagEnd::Item
             | TagEnd::FootnoteDefinition => {
                 if let Some(mut f) = self.stack.pop() {
-                    let children: Vec<Value> = f.inline.drain(..).collect();
+                    let children = std::mem::take(&mut f.inline);
                     f.node.insert("children".into(), Value::Array(children));
                     let node = Value::Object(f.node);
                     self.flush_block(node);
@@ -413,7 +413,7 @@ impl<'a> AstBuilder<'a> {
                 if let Some(mut f) = self.stack.pop() {
                     // children were accumulated as block children
                     f.node
-                        .insert("items".into(), Value::Array(f.inline.drain(..).collect()));
+                        .insert("items".into(), Value::Array(std::mem::take(&mut f.inline)));
                     let node = Value::Object(f.node);
                     self.flush_block(node);
                 }
@@ -424,7 +424,7 @@ impl<'a> AstBuilder<'a> {
                 if let Some(mut f) = self.stack.pop() {
                     f.node.insert(
                         "children".into(),
-                        Value::Array(f.inline.drain(..).collect()),
+                        Value::Array(std::mem::take(&mut f.inline)),
                     );
                     let cell = Value::Object(f.node);
                     if self.in_table_head {
@@ -439,7 +439,7 @@ impl<'a> AstBuilder<'a> {
             }
             TagEnd::TableRow => {
                 if !self.current_row.is_empty() {
-                    let row = Value::Array(self.current_row.drain(..).collect());
+                    let row = Value::Array(std::mem::take(&mut self.current_row));
                     self.table_rows.push(row);
                 }
             }
@@ -447,11 +447,11 @@ impl<'a> AstBuilder<'a> {
                 if let Some(mut f) = self.stack.pop() {
                     f.node.insert(
                         "headers".into(),
-                        Value::Array(self.table_headers.drain(..).collect()),
+                        Value::Array(std::mem::take(&mut self.table_headers)),
                     );
                     f.node.insert(
                         "rows".into(),
-                        Value::Array(self.table_rows.drain(..).collect()),
+                        Value::Array(std::mem::take(&mut self.table_rows)),
                     );
                     let node = Value::Object(f.node);
                     self.flush_block(node);
@@ -463,7 +463,7 @@ impl<'a> AstBuilder<'a> {
                 if let Some(mut f) = self.stack.pop() {
                     f.node.insert(
                         "children".into(),
-                        Value::Array(f.inline.drain(..).collect()),
+                        Value::Array(std::mem::take(&mut f.inline)),
                     );
                     let node = Value::Object(f.node);
                     // Append as child of enclosing definition_list
@@ -473,7 +473,7 @@ impl<'a> AstBuilder<'a> {
             TagEnd::DefinitionList => {
                 if let Some(mut f) = self.stack.pop() {
                     f.node
-                        .insert("items".into(), Value::Array(f.inline.drain(..).collect()));
+                        .insert("items".into(), Value::Array(std::mem::take(&mut f.inline)));
                     let node = Value::Object(f.node);
                     self.flush_block(node);
                 }

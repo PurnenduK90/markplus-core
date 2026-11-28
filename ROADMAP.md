@@ -15,8 +15,12 @@ This document outlines the current state of `markplus-core`, identifies areas fo
   - Expose a `read_yaml_data_as_ast` interface to natively convert YAML data into Markdown Table and Definition List AST nodes (similar to how JSON data is handled).
 
 ### Extensibility & Plugin Architecture
-- **Current State**: Extensions like Math (`$`), Directives (`:::`), and Widgets (`:[]`) are handled via hardcoded regex passes or prepasses (`event_filter::directive_prepass`).
-- **Goal**: Formalize an extensible plugin API. Allow consumers to register custom block/inline matchers that integrate directly into the event stream, rather than relying entirely on string masking and prepasses.
+- **Current State**: 
+  - Parser configurations (like enabling Tables or Math) are hardcoded inside `config::parser_options()`.
+  - Extensions like Math (`$`), Directives (`:::`), and Widgets (`:[]`) are handled via hardcoded regex passes or prepasses (`event_filter::directive_prepass`).
+- **Goal**: 
+  - Expose a programmable `ParseOptions` struct so consumers (like `markplus`) can dynamically toggle markdown parsing features at runtime.
+  - Formalize an extensible plugin API. Allow consumers to register custom block/inline matchers that integrate directly into the event stream, rather than relying entirely on string masking and prepasses.
 
 ## 2. WebAssembly (WASM) Optimizations
 
