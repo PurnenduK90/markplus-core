@@ -1,0 +1,491 @@
+//    Copyright [2026] [Purnendu Kumar]
+//
+//    Licensed under the Apache License, Version 2.0 (the "License");
+//    you may not use this file except in compliance with the License.
+//    You may obtain a copy of the License at
+//
+//        http://www.apache.org/licenses/LICENSE-2.0
+//
+//    Unless required by applicable law or agreed to in writing, software
+//    distributed under the License is distributed on an "AS IS" BASIS,
+//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//    See the License for the specific language governing permissions and
+//    limitations under the License.
+
+//! Pure, WASM-safe post-parse [`CorePlugin`] interface and [`CorePluginRegistry`].
+//!
+//! Stage 1 of compilation in `markplus-core` is strictly deterministic and plugin-free
+//! (source → [`SiteAsset`]). Stage 2 runs registered [`CorePlugin`] implementations in
+//! registration order to enrich node `data` maps, `asset.plugin_data`, or transform
+//! AST blocks (e.g., heading TOC extraction, mermaid pre-rendering, file includes).
+//!
+//! Guarantees provided by [`CorePluginRegistry::apply`]:
+//! - **Atomic:** plugins run on a working copy; the caller's asset (and diagnostics) are only
+//!   updated when every plugin succeeds.
+//! - **Structurally valid output:** after each plugin, [`validate_plugin_output`] checks that the
+//!   AST still only contains known node types and that `data` slots appear only where the
+//!   `v2.0` schema allows them. A violation fails the run and names the offending plugin.
+//! - **Attributed diagnostics:** plugins report non-fatal warnings through
+//!   [`CorePluginContext::warn`]; codes are prefixed with the plugin name (`include.missing_file`).
+
+use std::cell::RefCell;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+use crate::diagnostics::Diagnostic;
+use crate::json::SiteAsset;
+
+/// Default maximum nesting depth for plugins that resolve transitive references (e.g., `:::include`).
+pub const DEFAULT_MAX_INCLUDE_DEPTH: usize = 16;
+
+/// Node types whose `v2.0` schema allows a generic `"data"` enrichment slot.
+pub const DATA_NODE_TYPES: &[&str] = &["fenced", "directive", "widget"];
+
+/// Every node `t` discriminant defined by `schema/markplus-ast.v2.0.schema.json`.
+const KNOWN_NODE_TYPES: &[&str] = &[
+    "_cell",
+    "_def_title",
+    "_def_body",
+    "heading",
+    "paragraph",
+    "fenced",
+    "blockquote",
+    "list_item",
+    "list",
+    "table",
+    "definition_list",
+    "hr",
+    "html_block",
+    "footnote_def",
+    "math_block",
+    "text",
+    "em",
+    "strong",
+    "del",
+    "sup",
+    "sub",
+    "code_span",
+    "math_inline",
+    "link",
+    "image",
+    "widget",
+    "footnote_ref",
+    "task_marker",
+    "hard_break",
+    "raw_html",
+    "directive",
+];
+
+/// Node fields that hold child nodes (`rows` is an array of arrays of `_cell` nodes).
+const CHILD_FIELDS: &[&str] = &["children", "items", "headers", "rows"];
+
+/// Options controlling document compilation and post-parse [`CorePlugin`] execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Logical path of the source document being compiled (`None` for in-memory/WASM inputs).
+    pub source_path: Option<PathBuf>,
+    /// Workspace or project root directory used by path-resolving plugins (`None` on `wasm32`).
+    pub root_dir: Option<PathBuf>,
+    /// Maximum recursion depth for plugins that expand nested documents (`default: 16`).
+    pub max_include_depth: usize,
+    /// Nesting depth of the current compilation: `0` for the top-level document, incremented by
+    /// [`CompileOptions::nested`] each time a plugin compiles an included document.
+    pub include_depth: usize,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            source_path: None,
+            root_dir: None,
+            max_include_depth: DEFAULT_MAX_INCLUDE_DEPTH,
+            include_depth: 0,
+        }
+    }
+}
+
+impl CompileOptions {
+    /// Construct default [`CompileOptions`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the logical source document path.
+    pub fn with_source_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.source_path = Some(path.into());
+        self
+    }
+
+    /// Set the project/workspace root directory.
+    pub fn with_root_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.root_dir = Some(dir.into());
+        self
+    }
+
+    /// Override the maximum include recursion depth.
+    pub fn with_max_include_depth(mut self, depth: usize) -> Self {
+        self.max_include_depth = depth;
+        self
+    }
+
+    /// Options for compiling a document nested inside this one (e.g. an `:::include` target):
+    /// same root and limits, `include_depth + 1`, and no source path (set it with
+    /// [`Self::with_source_path`]).
+    ///
+    /// Returns an unnamed [`PluginError`] (attributed by the registry) once the nested depth
+    /// would exceed [`Self::max_include_depth`].
+    pub fn nested(&self) -> Result<Self, PluginError> {
+        let depth = self.include_depth + 1;
+        if depth > self.max_include_depth {
+            return Err(PluginError::message(format!(
+                "maximum include depth ({}) exceeded",
+                self.max_include_depth
+            )));
+        }
+        Ok(Self {
+            source_path: None,
+            root_dir: self.root_dir.clone(),
+            max_include_depth: self.max_include_depth,
+            include_depth: depth,
+        })
+    }
+}
+
+/// Error returned by a [`CorePlugin::transform`] execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginError {
+    /// Registered name of the failing plugin.
+    pub plugin: String,
+    /// Human-readable description of the failure.
+    pub message: String,
+}
+
+impl PluginError {
+    /// Create a [`PluginError`] naming the failing plugin and failure reason.
+    pub fn new(plugin: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            plugin: plugin.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Create an unnamed [`PluginError`] whose `plugin` name is filled by [`CorePluginRegistry`].
+    pub fn message(message: impl Into<String>) -> Self {
+        Self {
+            plugin: String::new(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for PluginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.plugin.is_empty() {
+            write!(f, "plugin error: {}", self.message)
+        } else {
+            write!(f, "plugin `{}` failed: {}", self.plugin, self.message)
+        }
+    }
+}
+
+impl std::error::Error for PluginError {}
+
+/// Collector for non-fatal [`Diagnostic`]s reported by plugins during a registry run.
+///
+/// Uses interior mutability so [`CorePluginContext`] can stay a cheap `Copy` value; it is
+/// single-threaded by design (plugins run sequentially).
+#[derive(Debug, Default)]
+pub struct DiagnosticSink {
+    items: RefCell<Vec<Diagnostic>>,
+}
+
+impl DiagnosticSink {
+    /// Create an empty sink.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a diagnostic verbatim.
+    pub fn push(&self, diagnostic: Diagnostic) {
+        self.items.borrow_mut().push(diagnostic);
+    }
+
+    /// Number of recorded diagnostics.
+    pub fn len(&self) -> usize {
+        self.items.borrow().len()
+    }
+
+    /// Return `true` when nothing has been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.items.borrow().is_empty()
+    }
+
+    /// Drop diagnostics recorded after the first `len` entries.
+    pub fn truncate(&self, len: usize) {
+        self.items.borrow_mut().truncate(len);
+    }
+
+    /// Consume the sink and return its diagnostics in report order.
+    pub fn into_inner(self) -> Vec<Diagnostic> {
+        self.items.into_inner()
+    }
+}
+
+/// Read-only execution context passed to every [`CorePlugin::transform`].
+#[derive(Debug, Clone, Copy)]
+pub struct CorePluginContext<'a> {
+    /// Source file path when compiling from disk (`None` on `wasm32` / raw strings).
+    pub source_path: Option<&'a Path>,
+    /// Root directory scope when compiling inside a workspace (`None` on `wasm32`).
+    pub root_dir: Option<&'a Path>,
+    /// Compilation options supplied to [`crate::parse_document_with`].
+    pub options: &'a CompileOptions,
+    /// Name of the plugin currently executing (set by [`CorePluginRegistry::apply`]; empty
+    /// outside a registry run).
+    pub plugin: &'static str,
+    diagnostics: &'a DiagnosticSink,
+}
+
+impl<'a> CorePluginContext<'a> {
+    /// Build a context from [`CompileOptions`] that reports diagnostics into `diagnostics`.
+    pub fn new(options: &'a CompileOptions, diagnostics: &'a DiagnosticSink) -> Self {
+        Self {
+            source_path: options.source_path.as_deref(),
+            root_dir: options.root_dir.as_deref(),
+            options,
+            plugin: "",
+            diagnostics,
+        }
+    }
+
+    /// Copy of this context attributed to `plugin`.
+    pub fn for_plugin(self, plugin: &'static str) -> Self {
+        Self { plugin, ..self }
+    }
+
+    /// Report a non-fatal warning. `code` is prefixed with the current plugin name
+    /// (`warn("missing_file", ..)` inside `include` records `include.missing_file`).
+    pub fn warn(&self, code: &str, message: impl Into<String>, range: Option<[usize; 2]>) {
+        self.report(Diagnostic::warning(code, message, range));
+    }
+
+    /// Report a diagnostic of any severity, prefixing its code with the current plugin name.
+    pub fn report(&self, mut diagnostic: Diagnostic) {
+        if !self.plugin.is_empty() {
+            diagnostic.code = format!("{}.{}", self.plugin, diagnostic.code);
+        }
+        self.diagnostics.push(diagnostic);
+    }
+}
+
+/// Post-parse AST enrichment/transform contract implemented by core plugins.
+///
+/// Plugins execute sequentially after Stage 1 parsing completes, mutating
+/// `asset.ast` or populating `node["data"]` / `asset.plugin_data` without
+/// modifying MarkPlus lexical/syntax rules.
+///
+/// The `Send + Sync` bound lets registries be shared across native threads; JavaScript-backed
+/// plugins on `wasm32` would need a separate, non-`Send` hook.
+pub trait CorePlugin: Send + Sync {
+    /// Unique identifier for this plugin (e.g. `"toc"`, `"mermaid"`, `"include"`).
+    fn name(&self) -> &'static str;
+
+    /// Inspect and/or transform the parsed [`SiteAsset`] in place.
+    fn transform(
+        &self,
+        asset: &mut SiteAsset,
+        ctx: &CorePluginContext<'_>,
+    ) -> Result<(), PluginError>;
+}
+
+/// Ordered registry of [`CorePlugin`] instances applied after core parsing.
+#[derive(Default)]
+pub struct CorePluginRegistry {
+    plugins: Vec<Box<dyn CorePlugin>>,
+}
+
+impl fmt::Debug for CorePluginRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&'static str> = self.names();
+        f.debug_struct("CorePluginRegistry")
+            .field("plugins", &names)
+            .finish()
+    }
+}
+
+impl CorePluginRegistry {
+    /// Create an empty plugin registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a plugin, replacing any existing entry with the same [`CorePlugin::name`].
+    pub fn register<P: CorePlugin + 'static>(&mut self, plugin: P) -> &mut Self {
+        self.register_boxed(Box::new(plugin))
+    }
+
+    /// Register a boxed plugin, replacing any existing entry with the same [`CorePlugin::name`].
+    pub fn register_boxed(&mut self, plugin: Box<dyn CorePlugin>) -> &mut Self {
+        let name = plugin.name();
+        if let Some(slot) = self.plugins.iter_mut().find(|p| p.name() == name) {
+            *slot = plugin;
+        } else {
+            self.plugins.push(plugin);
+        }
+        self
+    }
+
+    /// Fluent builder variant of [`Self::register`].
+    pub fn with<P: CorePlugin + 'static>(mut self, plugin: P) -> Self {
+        self.register(plugin);
+        self
+    }
+
+    /// Remove a registered plugin by name. Returns `true` if one was removed.
+    pub fn unregister(&mut self, name: &str) -> bool {
+        let before = self.plugins.len();
+        self.plugins.retain(|p| p.name() != name);
+        self.plugins.len() != before
+    }
+
+    /// Return `true` if a plugin with the given name is registered.
+    pub fn contains(&self, name: &str) -> bool {
+        self.plugins.iter().any(|p| p.name() == name)
+    }
+
+    /// Number of registered plugins.
+    pub fn len(&self) -> usize {
+        self.plugins.len()
+    }
+
+    /// Return `true` when no plugins are registered.
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty()
+    }
+
+    /// Return registered plugin names in execution order.
+    pub fn names(&self) -> Vec<&'static str> {
+        self.plugins.iter().map(|p| p.name()).collect()
+    }
+
+    /// Apply every registered [`CorePlugin`] in registration order, atomically.
+    ///
+    /// Plugins run on a working copy of `asset`. After each plugin the copy is checked with
+    /// [`validate_plugin_output`]. On the first [`PluginError`] or invalid output, `asset` is left
+    /// untouched, diagnostics reported during this run are discarded, and the error (named after
+    /// the failing plugin) is returned.
+    pub fn apply(
+        &self,
+        asset: &mut SiteAsset,
+        ctx: &CorePluginContext<'_>,
+    ) -> Result<(), PluginError> {
+        if self.plugins.is_empty() {
+            return Ok(());
+        }
+        let diag_mark = ctx.diagnostics.len();
+        let mut work = asset.clone();
+        for plugin in &self.plugins {
+            let name = plugin.name();
+            let result = plugin
+                .transform(&mut work, &ctx.for_plugin(name))
+                .map_err(|mut err| {
+                    if err.plugin.is_empty() {
+                        err.plugin = name.to_owned();
+                    }
+                    err
+                })
+                .and_then(|()| {
+                    validate_plugin_output(&work).map_err(|reason| {
+                        PluginError::new(name, format!("produced an invalid AST: {reason}"))
+                    })
+                });
+            if let Err(err) = result {
+                ctx.diagnostics.truncate(diag_mark);
+                return Err(err);
+            }
+        }
+        *asset = work;
+        Ok(())
+    }
+}
+
+/// Structural check of a [`SiteAsset`] after plugin execution (WASM-safe, dependency-free).
+///
+/// Verifies that every node reachable through `children`, `items`, `headers`, and `rows` is an
+/// object with a known `v2.0` node type, and that `"data"` appears only on
+/// [`DATA_NODE_TYPES`] and is always an object. This catches the common plugin mistakes; it is
+/// not a full JSON Schema validation (use `schema/markplus-ast.v2.0.schema.json` in tests for that).
+pub fn validate_plugin_output(asset: &SiteAsset) -> Result<(), String> {
+    for (idx, node) in asset.ast.iter().enumerate() {
+        check_node(node, &format!("/ast/{idx}"))?;
+    }
+    Ok(())
+}
+
+fn check_node(node: &Value, path: &str) -> Result<(), String> {
+    let obj = node
+        .as_object()
+        .ok_or_else(|| format!("{path}: node must be an object, found {node}"))?;
+    let t = obj
+        .get("t")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{path}: node is missing a string `t` field"))?;
+    if !KNOWN_NODE_TYPES.contains(&t) {
+        return Err(format!("{path}: unknown node type `{t}`"));
+    }
+    if let Some(data) = obj.get("data") {
+        if !DATA_NODE_TYPES.contains(&t) {
+            return Err(format!(
+                "{path}: `data` is only allowed on fenced, directive, and widget nodes, not `{t}`"
+            ));
+        }
+        if !data.is_object() {
+            return Err(format!("{path}: `data` must be an object"));
+        }
+    }
+    for field in CHILD_FIELDS {
+        if let Some(child) = obj.get(*field) {
+            check_children(child, &format!("{path}/{field}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_children(val: &Value, path: &str) -> Result<(), String> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| format!("{path}: must be an array"))?;
+    for (idx, item) in items.iter().enumerate() {
+        let item_path = format!("{path}/{idx}");
+        if item.is_array() {
+            // `table.rows` is an array of rows, each an array of `_cell` nodes
+            check_children(item, &item_path)?;
+        } else {
+            check_node(item, &item_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ensure `asset.plugin_data` is initialized as an object map and return a mutable reference to it.
+pub fn ensure_plugin_data(asset: &mut SiteAsset) -> &mut Map<String, Value> {
+    asset.plugin_data.get_or_insert_with(Map::new)
+}
+
+/// Return the node's `"data"` object map, creating it if absent.
+///
+/// Returns `None` (and leaves the node unchanged) when `node` is not an object, its `t` is not
+/// one of [`DATA_NODE_TYPES`] (the `v2.0` schema forbids `data` elsewhere), or an existing
+/// `data` value is not an object (it is never overwritten).
+pub fn ensure_node_data(node: &mut Value) -> Option<&mut Map<String, Value>> {
+    let obj = node.as_object_mut()?;
+    let t = obj.get("t").and_then(Value::as_str)?;
+    if !DATA_NODE_TYPES.contains(&t) {
+        return None;
+    }
+    obj.entry("data")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+}

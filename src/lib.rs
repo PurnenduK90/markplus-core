@@ -50,12 +50,18 @@ pub mod json;
 #[cfg(not(target_arch = "wasm32"))]
 /// Mermaid logic converting .mmd definitions to SVG renderable fenced nodes.
 pub mod mermaid;
+/// Pure, WASM-safe post-parse [`CorePlugin`] interface and registry.
+pub mod plugin;
 pub(crate) mod yaml;
 
 use json::SiteAsset;
 use serde_json::Value;
 
 pub use diagnostics::{Diagnostic, DiagnosticSeverity, ParseOutput};
+pub use plugin::{
+    CompileOptions, CorePlugin, CorePluginContext, CorePluginRegistry, DiagnosticSink, PluginError,
+    validate_plugin_output,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use json::{read_and_validate_asset, read_asset_json, validate_asset_json_str};
@@ -82,12 +88,21 @@ use wasm_bindgen::prelude::*;
 pub enum CompileError {
     /// The document frontmatter could not be parsed as YAML.
     InvalidFrontmatter(String),
+    /// A post-parse [`CorePlugin`] returned an error.
+    Plugin(PluginError),
+}
+
+impl From<PluginError> for CompileError {
+    fn from(err: PluginError) -> Self {
+        Self::Plugin(err)
+    }
 }
 
 impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidFrontmatter(msg) => write!(f, "invalid frontmatter: {msg}"),
+            Self::Plugin(err) => write!(f, "{err}"),
         }
     }
 }
@@ -143,6 +158,45 @@ pub fn parse_document_with_diagnostics(raw_md: &str) -> Result<ParseOutput, Comp
 /// ```
 pub fn parse_document(raw_md: &str) -> Result<SiteAsset, CompileError> {
     parse_document_with_diagnostics(raw_md).map(|out| out.asset)
+}
+
+/// Apply all [`CorePlugin`] transforms in `registry` onto an existing [`SiteAsset`].
+///
+/// Atomic: on error `asset` is left exactly as it was. On success, returns the non-fatal
+/// diagnostics the plugins reported (codes prefixed with the plugin name).
+pub fn apply_core_plugins(
+    asset: &mut SiteAsset,
+    registry: &CorePluginRegistry,
+    options: &CompileOptions,
+) -> Result<Vec<Diagnostic>, CompileError> {
+    let sink = DiagnosticSink::new();
+    let ctx = CorePluginContext::new(options, &sink);
+    registry.apply(asset, &ctx).map_err(CompileError::Plugin)?;
+    Ok(sink.into_inner())
+}
+
+/// Parse a raw `.md` document and apply registered [`CorePlugin`] transforms,
+/// returning the enriched [`SiteAsset`] plus non-fatal parser diagnostics followed by
+/// plugin-reported diagnostics.
+pub fn parse_document_with_plugins_and_diagnostics(
+    raw_md: &str,
+    registry: &CorePluginRegistry,
+    options: &CompileOptions,
+) -> Result<ParseOutput, CompileError> {
+    let mut out = parse_document_with_diagnostics(raw_md)?;
+    let plugin_diagnostics = apply_core_plugins(&mut out.asset, registry, options)?;
+    out.diagnostics.extend(plugin_diagnostics);
+    Ok(out)
+}
+
+/// Parse a raw `.md` document deterministically and run registered post-parse
+/// [`CorePlugin`] transforms with the supplied [`CompileOptions`].
+pub fn parse_document_with(
+    raw_md: &str,
+    registry: &CorePluginRegistry,
+    options: &CompileOptions,
+) -> Result<SiteAsset, CompileError> {
+    parse_document_with_plugins_and_diagnostics(raw_md, registry, options).map(|out| out.asset)
 }
 
 /// Parse a pre-stripped Markdown body (no frontmatter) into an AST array plus diagnostics.
@@ -1571,5 +1625,552 @@ $$
             let text = &children(last)[0];
             assert_eq!(text["range"], json!([at, at + 5]), "{md:?}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // TASK-CORE-03: CorePlugin trait & CorePluginRegistry tests
+    // -----------------------------------------------------------------------
+
+    struct MockTocPlugin;
+
+    impl CorePlugin for MockTocPlugin {
+        fn name(&self) -> &'static str {
+            "toc"
+        }
+
+        fn transform(
+            &self,
+            asset: &mut SiteAsset,
+            ctx: &CorePluginContext<'_>,
+        ) -> Result<(), PluginError> {
+            let mut entries = Vec::new();
+            for block in &asset.ast {
+                if block["t"] == "heading" {
+                    let level = block["level"].as_u64().unwrap_or(1);
+                    let text: String = block["children"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                                .collect::<String>()
+                        })
+                        .unwrap_or_default();
+                    entries.push(json!({ "level": level, "text": text }));
+                }
+            }
+            let pdata = crate::plugin::ensure_plugin_data(asset);
+            pdata.insert("toc".into(), Value::Array(entries));
+            if let Some(src) = ctx.source_path {
+                pdata.insert(
+                    "source".into(),
+                    Value::String(src.to_string_lossy().into_owned()),
+                );
+            }
+            if let Some(root) = ctx.root_dir {
+                pdata.insert(
+                    "root".into(),
+                    Value::String(root.to_string_lossy().into_owned()),
+                );
+            }
+            pdata.insert("max_depth".into(), json!(ctx.options.max_include_depth));
+            Ok(())
+        }
+    }
+
+    struct MockEnrichNodesPlugin {
+        tag: &'static str,
+    }
+
+    impl CorePlugin for MockEnrichNodesPlugin {
+        fn name(&self) -> &'static str {
+            "enrich"
+        }
+
+        fn transform(
+            &self,
+            asset: &mut SiteAsset,
+            _ctx: &CorePluginContext<'_>,
+        ) -> Result<(), PluginError> {
+            fn walk(val: &mut Value, tag: &str) {
+                if let Some(obj) = val.as_object_mut()
+                    && let Some(t) = obj.get("t").and_then(Value::as_str)
+                    && matches!(t, "fenced" | "directive" | "widget")
+                    && let Some(data) = crate::plugin::ensure_node_data(val)
+                {
+                    data.insert("tag".into(), json!(tag));
+                }
+                match val {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            walk(item, tag);
+                        }
+                    }
+                    Value::Object(obj) => {
+                        for (k, v) in obj {
+                            if k != "data" && (v.is_array() || v.is_object()) {
+                                walk(v, tag);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let saw_toc = asset
+                .plugin_data
+                .as_ref()
+                .and_then(|m| m.get("toc"))
+                .is_some();
+            crate::plugin::ensure_plugin_data(asset).insert("saw_toc".into(), json!(saw_toc));
+            for block in &mut asset.ast {
+                walk(block, self.tag);
+            }
+            Ok(())
+        }
+    }
+
+    struct FailingPlugin(&'static str, bool);
+
+    impl CorePlugin for FailingPlugin {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        fn transform(
+            &self,
+            _asset: &mut SiteAsset,
+            _ctx: &CorePluginContext<'_>,
+        ) -> Result<(), PluginError> {
+            if self.1 {
+                Err(PluginError::message("unnamed failure"))
+            } else {
+                Err(PluginError::new(self.0, "explicit failure"))
+            }
+        }
+    }
+
+    #[test]
+    fn core_plugin_pipeline_enriches_asset_and_validates_v2_schema() {
+        let md = "---\ntitle: Plugin Demo\n---\n# Overview\n\n:::callout kind=info\nInside :[Ctrl]{kbd}\n:::\n\n```mermaid\ngraph TD; A-->B\n```\n";
+        let options = CompileOptions::new()
+            .with_source_path("docs/guide.md")
+            .with_root_dir("docs")
+            .with_max_include_depth(8);
+
+        let registry = CorePluginRegistry::new()
+            .with(MockTocPlugin)
+            .with(MockEnrichNodesPlugin { tag: "v2" });
+
+        assert_eq!(registry.len(), 2);
+        assert!(!registry.is_empty());
+        assert!(registry.contains("toc"));
+        assert_eq!(registry.names(), vec!["toc", "enrich"]);
+        assert!(format!("{registry:?}").contains("toc"));
+
+        // Stage 1 output stays identical regardless of registered plugins
+        let stage1 = parse_document(md).unwrap();
+        assert!(stage1.plugin_data.is_none());
+
+        // Stage 1 parity with empty registry
+        assert_eq!(
+            parse_document_with(md, &CorePluginRegistry::new(), &options).unwrap(),
+            stage1
+        );
+
+        // Stage 2 enriches plugin_data + node.data cleanly and validates against v2.0 schema
+        let out = parse_document_with_plugins_and_diagnostics(md, &registry, &options).unwrap();
+        assert!(out.diagnostics.is_empty());
+
+        fn strip_data_slots(val: &mut Value) {
+            match val {
+                Value::Object(obj) => {
+                    obj.remove("data");
+                    for v in obj.values_mut() {
+                        strip_data_slots(v);
+                    }
+                }
+                Value::Array(arr) => {
+                    for v in arr {
+                        strip_data_slots(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stripped_ast = out.asset.ast.clone();
+        for b in &mut stripped_ast {
+            strip_data_slots(b);
+        }
+        assert_eq!(stripped_ast, stage1.ast);
+
+        let pdata = out.asset.plugin_data.as_ref().unwrap();
+        assert_eq!(pdata["toc"], json!([{ "level": 1, "text": "Overview" }]));
+        assert_eq!(pdata["source"], "docs/guide.md");
+        assert_eq!(pdata["root"], "docs");
+        assert_eq!(pdata["max_depth"], 8);
+        assert_eq!(pdata["saw_toc"], true);
+
+        let dir = find_block(&out.asset.ast, "directive");
+        assert_eq!(dir["data"]["tag"], "v2");
+        let para = find_child(dir, "paragraph");
+        let widget = find_child(para, "widget");
+        assert_eq!(widget["data"]["tag"], "v2");
+        let fenced = find_block(&out.asset.ast, "fenced");
+        assert_eq!(fenced["data"]["tag"], "v2");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let full_val = serde_json::to_value(&out.asset).unwrap();
+            let errors: Vec<String> = v2_validator()
+                .iter_errors(&full_val)
+                .map(|e| format!("{e} at {}", e.instance_path()))
+                .collect();
+            assert!(errors.is_empty(), "v2.0 validation errors: {errors:?}");
+        }
+
+        // `parse_document_with` parity check
+        let direct = parse_document_with(md, &registry, &options).unwrap();
+        assert_eq!(direct, out.asset);
+    }
+
+    #[test]
+    fn core_plugin_registry_replace_unregister_and_error_handling() {
+        let mut reg = CorePluginRegistry::new();
+        assert!(reg.is_empty());
+
+        reg.register(MockTocPlugin);
+        reg.register(MockEnrichNodesPlugin { tag: "first" });
+        // Re-registering same plugin name replaces in place without changing order
+        reg.register(MockEnrichNodesPlugin { tag: "second" });
+        assert_eq!(reg.names(), vec!["toc", "enrich"]);
+        assert_eq!(reg.len(), 2);
+
+        let asset = parse_document("# H\n\n```rs\nx\n```\n").unwrap();
+        let mut replaced_asset = asset.clone();
+        apply_core_plugins(&mut replaced_asset, &reg, &CompileOptions::default()).unwrap();
+        assert_eq!(
+            find_block(&replaced_asset.ast, "fenced")["data"]["tag"],
+            "second"
+        );
+
+        assert!(reg.unregister("toc"));
+        assert!(!reg.unregister("missing"));
+        assert!(!reg.contains("toc"));
+        assert_eq!(reg.names(), vec!["enrich"]);
+
+        // Error with empty plugin name is attributed automatically by registry
+        reg.register(FailingPlugin("broken", true));
+        let err = parse_document_with("# Hi\n", &reg, &CompileOptions::default()).unwrap_err();
+        assert_eq!(
+            err,
+            CompileError::Plugin(PluginError::new("broken", "unnamed failure"))
+        );
+        assert!(
+            err.to_string()
+                .contains("plugin `broken` failed: unnamed failure")
+        );
+
+        // Error with explicit plugin name is preserved verbatim by registry
+        reg.register(FailingPlugin("broken", false));
+        let explicit_applied_err =
+            parse_document_with("# Hi\n", &reg, &CompileOptions::default()).unwrap_err();
+        assert_eq!(
+            explicit_applied_err,
+            CompileError::Plugin(PluginError::new("broken", "explicit failure"))
+        );
+
+        // Unnamed Display formatting & From<PluginError>
+        let unnamed = PluginError::message("raw");
+        assert_eq!(unnamed.to_string(), "plugin error: raw");
+        let explicit_err: CompileError = PluginError::new("p", "boom").into();
+        assert_eq!(explicit_err.to_string(), "plugin `p` failed: boom");
+
+        // Ensure non-object node / non-object existing `data` slot behave safely
+        let mut scalar = json!(123);
+        assert!(crate::plugin::ensure_node_data(&mut scalar).is_none());
+        let mut bad_data = json!({ "t": "fenced", "data": "corrupt" });
+        assert!(crate::plugin::ensure_node_data(&mut bad_data).is_none());
+        assert_eq!(
+            bad_data["data"], "corrupt",
+            "existing data must never be overwritten"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // TASK-CORE-03 review fixes
+    // -----------------------------------------------------------------------
+
+    /// Plugin driven by a closure, for compact one-off behaviours in tests.
+    struct FnPlugin<F>(&'static str, F);
+
+    impl<F> CorePlugin for FnPlugin<F>
+    where
+        F: Fn(&mut SiteAsset, &CorePluginContext<'_>) -> Result<(), PluginError> + Send + Sync,
+    {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        fn transform(
+            &self,
+            asset: &mut SiteAsset,
+            ctx: &CorePluginContext<'_>,
+        ) -> Result<(), PluginError> {
+            (self.1)(asset, ctx)
+        }
+    }
+
+    const PLUGIN_DOC: &str =
+        "# Title\n\n:::note\nhi :[k]{kbd}\n:::\n\n```mermaid\nA-->B\n```\n\n| a |\n| - |\n| b |\n";
+
+    #[test]
+    fn ensure_node_data_only_touches_schema_data_slots() {
+        let mut asset = parse_document(PLUGIN_DOC).unwrap();
+
+        // Heading: refused and left unchanged
+        let before = asset.ast[0].clone();
+        assert!(crate::plugin::ensure_node_data(&mut asset.ast[0]).is_none());
+        assert_eq!(asset.ast[0], before);
+
+        // Node without `t`
+        assert!(crate::plugin::ensure_node_data(&mut json!({ "x": 1 })).is_none());
+
+        // fenced / directive / widget: created on demand
+        for t in ["fenced", "directive", "widget"] {
+            let mut node = json!({ "t": t });
+            crate::plugin::ensure_node_data(&mut node)
+                .unwrap()
+                .insert("k".into(), json!(1));
+            assert_eq!(node["data"], json!({ "k": 1 }), "{t}");
+        }
+
+        // Existing object data is extended, never replaced
+        let mut node = json!({ "t": "fenced", "data": { "svg": "<svg/>" } });
+        crate::plugin::ensure_node_data(&mut node)
+            .unwrap()
+            .insert("k".into(), json!(2));
+        assert_eq!(node["data"], json!({ "svg": "<svg/>", "k": 2 }));
+    }
+
+    #[test]
+    fn failing_plugin_leaves_asset_and_diagnostics_untouched() {
+        let original = parse_document(PLUGIN_DOC).unwrap();
+        let registry = CorePluginRegistry::new()
+            .with(FnPlugin(
+                "first",
+                |a: &mut SiteAsset, ctx: &CorePluginContext<'_>| {
+                    crate::plugin::ensure_plugin_data(a).insert("first".into(), json!(true));
+                    ctx.warn("ran", "first ran", None);
+                    Ok(())
+                },
+            ))
+            .with(FnPlugin(
+                "second",
+                |a: &mut SiteAsset, ctx: &CorePluginContext<'_>| {
+                    a.ast.clear();
+                    ctx.warn("ran", "second ran", None);
+                    Err(PluginError::message("boom"))
+                },
+            ));
+
+        let mut asset = original.clone();
+        let err = apply_core_plugins(&mut asset, &registry, &CompileOptions::new()).unwrap_err();
+        assert_eq!(
+            err,
+            CompileError::Plugin(PluginError::new("second", "boom"))
+        );
+        assert_eq!(
+            asset, original,
+            "a failed run must not leak partial changes"
+        );
+
+        // Diagnostics reported during a failed registry run are discarded, earlier ones kept
+        let sink = DiagnosticSink::new();
+        sink.push(Diagnostic::warning("pre.existing", "kept", None));
+        let options = CompileOptions::new();
+        let ctx = CorePluginContext::new(&options, &sink);
+        let mut asset = original.clone();
+        assert!(registry.apply(&mut asset, &ctx).is_err());
+        let codes: Vec<String> = sink.into_inner().into_iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["pre.existing"]);
+        assert_eq!(asset, original);
+    }
+
+    #[test]
+    fn invalid_plugin_output_is_rejected_and_attributed() {
+        type Mutation = fn(&mut SiteAsset);
+        let cases: [(&str, Mutation, &str); 6] = [
+            (
+                "unknown block type",
+                |a| a.ast.push(json!({ "t": "not_a_node" })),
+                "unknown node type `not_a_node`",
+            ),
+            (
+                "data on heading",
+                |a| a.ast[0]["data"] = json!({ "x": 1 }),
+                "/ast/0: `data` is only allowed on fenced, directive, and widget nodes, not `heading`",
+            ),
+            (
+                "non-object data",
+                |a| {
+                    let fenced = a.ast.iter_mut().find(|n| n["t"] == "fenced").unwrap();
+                    fenced["data"] = json!("svg");
+                },
+                "`data` must be an object",
+            ),
+            (
+                "nested unknown inline",
+                |a| a.ast[0]["children"] = json!([{ "t": "bogus" }]),
+                "/ast/0/children/0: unknown node type `bogus`",
+            ),
+            (
+                "table cell",
+                |a| {
+                    let table = a.ast.iter_mut().find(|n| n["t"] == "table").unwrap();
+                    table["rows"][0][0]["data"] = json!({});
+                },
+                "/rows/0/0: `data` is only allowed",
+            ),
+            (
+                "missing t",
+                |a| a.ast.push(json!({ "text": "x" })),
+                "missing a string `t` field",
+            ),
+        ];
+
+        for (label, mutate, expected) in cases {
+            let registry = CorePluginRegistry::new().with(FnPlugin(
+                "bad",
+                move |a: &mut SiteAsset, _: &CorePluginContext<'_>| {
+                    mutate(a);
+                    Ok(())
+                },
+            ));
+            let err = parse_document_with(PLUGIN_DOC, &registry, &CompileOptions::new())
+                .expect_err(label);
+            let CompileError::Plugin(err) = err else {
+                panic!("{label}: expected plugin error, got {err:?}");
+            };
+            assert_eq!(err.plugin, "bad", "{label}");
+            assert!(
+                err.message.starts_with("produced an invalid AST: ")
+                    && err.message.contains(expected),
+                "{label}: {}",
+                err.message
+            );
+        }
+
+        // The structural check accepts genuine parser output and valid enrichment
+        let mut asset = parse_document(PLUGIN_DOC).unwrap();
+        assert_eq!(crate::validate_plugin_output(&asset), Ok(()));
+        let dir = asset
+            .ast
+            .iter_mut()
+            .find(|n| n["t"] == "directive")
+            .unwrap();
+        crate::plugin::ensure_node_data(dir)
+            .unwrap()
+            .insert("ok".into(), json!(true));
+        assert_eq!(crate::validate_plugin_output(&asset), Ok(()));
+    }
+
+    #[test]
+    fn plugin_diagnostics_are_prefixed_and_merged_after_parser_diagnostics() {
+        let registry = CorePluginRegistry::new().with(FnPlugin(
+            "include",
+            |_: &mut SiteAsset, ctx: &CorePluginContext<'_>| {
+                assert_eq!(ctx.plugin, "include");
+                ctx.warn("missing_file", "could not read part.md", Some([0, 4]));
+                let mut err = Diagnostic::warning("cycle", "a.md -> a.md", None);
+                err.severity = DiagnosticSeverity::Error;
+                ctx.report(err);
+                Ok(())
+            },
+        ));
+
+        // `:::open` is unclosed, so the parser reports `directive.unclosed` first
+        let out = parse_document_with_plugins_and_diagnostics(
+            ":::open\nbody\n",
+            &registry,
+            &CompileOptions::new(),
+        )
+        .unwrap();
+        let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            vec![
+                "directive.unclosed",
+                "include.missing_file",
+                "include.cycle"
+            ]
+        );
+        assert_eq!(out.diagnostics[1].range, Some([0, 4]));
+        assert_eq!(out.diagnostics[2].severity, DiagnosticSeverity::Error);
+
+        // apply_core_plugins returns only the plugin diagnostics
+        let mut asset = parse_document("# x\n").unwrap();
+        let diags = apply_core_plugins(&mut asset, &registry, &CompileOptions::new()).unwrap();
+        assert_eq!(diags.len(), 2);
+
+        // Outside a registry run the code is recorded verbatim
+        let sink = DiagnosticSink::new();
+        let options = CompileOptions::new();
+        let ctx = CorePluginContext::new(&options, &sink);
+        assert_eq!(ctx.plugin, "");
+        ctx.warn("raw", "no prefix", None);
+        assert!(!sink.is_empty());
+        assert_eq!(sink.into_inner()[0].code, "raw");
+    }
+
+    #[test]
+    fn compile_options_nested_tracks_include_depth() {
+        let top = CompileOptions::new()
+            .with_source_path("docs/a.md")
+            .with_root_dir("docs")
+            .with_max_include_depth(2);
+        assert_eq!(top.include_depth, 0);
+
+        let child = top.nested().unwrap();
+        assert_eq!(child.include_depth, 1);
+        assert_eq!(child.root_dir, top.root_dir);
+        assert_eq!(child.max_include_depth, 2);
+        assert_eq!(child.source_path, None);
+
+        let grandchild = child.nested().unwrap();
+        assert_eq!(grandchild.include_depth, 2);
+        let err = grandchild.nested().unwrap_err();
+        assert_eq!(err.plugin, "");
+        assert_eq!(err.message, "maximum include depth (2) exceeded");
+
+        // A self-including plugin recursing through `nested()` stops at the limit and the
+        // registry attributes the failure to it.
+        struct SelfInclude;
+        impl CorePlugin for SelfInclude {
+            fn name(&self) -> &'static str {
+                "self-include"
+            }
+            fn transform(
+                &self,
+                _asset: &mut SiteAsset,
+                ctx: &CorePluginContext<'_>,
+            ) -> Result<(), PluginError> {
+                let child = ctx.options.nested()?;
+                let registry = CorePluginRegistry::new().with(SelfInclude);
+                parse_document_with("x\n", &registry, &child)
+                    .map(|_| ())
+                    .map_err(|e| PluginError::message(e.to_string()))
+            }
+        }
+        let registry = CorePluginRegistry::new().with(SelfInclude);
+        let options = CompileOptions::new().with_max_include_depth(3);
+        let err = parse_document_with("x\n", &registry, &options).unwrap_err();
+        let CompileError::Plugin(err) = err else {
+            panic!("expected plugin error");
+        };
+        assert_eq!(err.plugin, "self-include");
+        assert!(
+            err.message.contains("maximum include depth (3) exceeded"),
+            "{err}"
+        );
     }
 }
