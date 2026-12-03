@@ -35,21 +35,25 @@
 //! }
 //! ```
 
-pub(crate) mod ast;
+/// Canonical MarkPlus emitter ([`to_canonical_markdown`]).
+pub mod canonical;
 #[cfg(not(target_arch = "wasm32"))]
 /// Source code parsing logic converting code strings into fenced AST nodes.
 pub mod code;
-pub(crate) mod config;
 #[cfg(not(target_arch = "wasm32"))]
 /// CSV parsing logic converting flat csv lines into table AST nodes.
 pub mod csv;
+/// Global AST nesting cap ([`depth::MAX_NESTING_DEPTH`]).
+pub mod depth;
 /// Non-fatal parser diagnostics and combined [`ParseOutput`].
 pub mod diagnostics;
-pub(crate) mod event_filter;
 pub mod json;
 #[cfg(not(target_arch = "wasm32"))]
 /// Mermaid logic converting .mmd definitions to SVG renderable fenced nodes.
 pub mod mermaid;
+/// Compat → Canonical AST normalization ([`normalize_asset`]).
+pub mod normalize;
+pub(crate) mod parser;
 /// Pure, WASM-safe post-parse [`CorePlugin`] interface and registry.
 pub mod plugin;
 pub(crate) mod yaml;
@@ -57,7 +61,10 @@ pub(crate) mod yaml;
 use json::SiteAsset;
 use serde_json::Value;
 
+pub use canonical::to_canonical_markdown;
 pub use diagnostics::{Diagnostic, DiagnosticSeverity, ParseOutput};
+pub use normalize::{NormalizeReport, normalize_asset};
+pub use parser::ParseMode;
 pub use plugin::{
     CompileOptions, CorePlugin, CorePluginContext, CorePluginRegistry, DiagnosticSink, PluginError,
     validate_plugin_output,
@@ -125,24 +132,20 @@ impl std::error::Error for CompileError {}
 /// std::fs::write("dist/note.json", asset.to_json().unwrap())?;
 /// ```
 pub fn parse_document_with_diagnostics(raw_md: &str) -> Result<ParseOutput, CompileError> {
-    let (body, frontmatter_str, had_bom) = event_filter::frontmatter_prepass(raw_md);
-    let mut diagnostics = Vec::new();
-    if had_bom {
-        diagnostics.push(Diagnostic::warning(
-            "frontmatter.bom_stripped",
-            "stripped leading UTF-8 BOM (U+FEFF) from document",
-            None,
-        ));
-    }
-    let (masked, directives) = event_filter::directive_prepass(body, &mut diagnostics);
-    let events = event_filter::parse(&masked);
-    let rich = event_filter::transform_events(&masked, events, &mut diagnostics, None);
-    let ast = ast::build_ast(rich, directives, &mut diagnostics);
-    let meta = crate::yaml::parse_yaml_frontmatter(frontmatter_str.as_deref())?;
-    Ok(ParseOutput {
-        asset: SiteAsset::new(meta, ast),
-        diagnostics,
-    })
+    parse_document_with_mode(raw_md, ParseMode::Compat)
+}
+
+/// Like [`parse_document_with_diagnostics`] in the given [`ParseMode`]:
+/// [`ParseMode::Canonical`] returns the same AST plus a `canonical.*` warning
+/// for each legacy construct (alerts, indented code, raw HTML, wikilinks).
+///
+/// The leading BOM and YAML frontmatter are split off first; every range
+/// refers to the body after them.
+pub fn parse_document_with_mode(
+    raw_md: &str,
+    mode: ParseMode,
+) -> Result<ParseOutput, CompileError> {
+    parser::parse_document(raw_md, mode)
 }
 
 /// Parse a raw `.md` source (may contain YAML frontmatter) into a
@@ -175,7 +178,7 @@ pub fn apply_core_plugins(
     Ok(sink.into_inner())
 }
 
-/// Parse a raw `.md` document and apply registered [`CorePlugin`] transforms,
+/// Parse a raw `.md` document in `options.parse_mode` and apply registered [`CorePlugin`] transforms,
 /// returning the enriched [`SiteAsset`] plus non-fatal parser diagnostics followed by
 /// plugin-reported diagnostics.
 pub fn parse_document_with_plugins_and_diagnostics(
@@ -183,14 +186,14 @@ pub fn parse_document_with_plugins_and_diagnostics(
     registry: &CorePluginRegistry,
     options: &CompileOptions,
 ) -> Result<ParseOutput, CompileError> {
-    let mut out = parse_document_with_diagnostics(raw_md)?;
+    let mut out = parse_document_with_mode(raw_md, options.parse_mode)?;
     let plugin_diagnostics = apply_core_plugins(&mut out.asset, registry, options)?;
     out.diagnostics.extend(plugin_diagnostics);
     Ok(out)
 }
 
-/// Parse a raw `.md` document deterministically and run registered post-parse
-/// [`CorePlugin`] transforms with the supplied [`CompileOptions`].
+/// Parse a raw `.md` document deterministically in `options.parse_mode` and run registered
+/// post-parse [`CorePlugin`] transforms with the supplied [`CompileOptions`].
 pub fn parse_document_with(
     raw_md: &str,
     registry: &CorePluginRegistry,
@@ -201,12 +204,12 @@ pub fn parse_document_with(
 
 /// Parse a pre-stripped Markdown body (no frontmatter) into an AST array plus diagnostics.
 pub fn parse_body_with_diagnostics(body: &str) -> (Vec<Value>, Vec<Diagnostic>) {
-    let mut diagnostics = Vec::new();
-    let (masked, directives) = event_filter::directive_prepass(body, &mut diagnostics);
-    let events = event_filter::parse(&masked);
-    let rich = event_filter::transform_events(&masked, events, &mut diagnostics, None);
-    let ast = ast::build_ast(rich, directives, &mut diagnostics);
-    (ast, diagnostics)
+    parse_body_with_mode(body, ParseMode::Compat)
+}
+
+/// Like [`parse_body_with_diagnostics`] in the given [`ParseMode`].
+pub fn parse_body_with_mode(body: &str, mode: ParseMode) -> (Vec<Value>, Vec<Diagnostic>) {
+    parser::parse_body(body, mode)
 }
 
 /// Parse a pre-stripped Markdown body (no frontmatter) into an AST array.
@@ -217,9 +220,23 @@ pub fn parse_body(body: &str) -> Vec<Value> {
     parse_body_with_diagnostics(body).0
 }
 
+/// Convert a (possibly legacy) Markdown document into canonical MarkPlus text:
+/// parse in [`ParseMode::Compat`], [`normalize_asset`], then
+/// [`to_canonical_markdown`]. Returns the text plus the parser's and the
+/// normalizer's diagnostics (HTML with no canonical form is kept and reported
+/// as `normalize.html_kept`).
+pub fn convert_document(raw_md: &str) -> Result<(String, Vec<Diagnostic>), CompileError> {
+    let ParseOutput {
+        mut asset,
+        mut diagnostics,
+    } = parse_document_with_diagnostics(raw_md)?;
+    diagnostics.extend(normalize_asset(&mut asset).diagnostics);
+    Ok((to_canonical_markdown(&asset), diagnostics))
+}
+
 /// Return the Markdown body with an optional leading UTF-8 BOM and YAML frontmatter block removed.
 pub fn strip_frontmatter(raw: &str) -> &str {
-    event_filter::frontmatter_prepass(raw).0
+    parser::frontmatter::frontmatter_prepass(raw).0
 }
 
 // ---------------------------------------------------------------------------
@@ -238,9 +255,18 @@ pub fn get_ast(body: String) -> String {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn get_frontmatter(raw_md: String) -> String {
-    event_filter::frontmatter_prepass(&raw_md)
+    parser::frontmatter::frontmatter_prepass(&raw_md)
         .1
         .unwrap_or_default()
+}
+
+/// Returns the document converted to canonical MarkPlus text ([`convert_document`]).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn get_canonical_markdown(raw_md: String) -> Result<String, String> {
+    convert_document(&raw_md)
+        .map(|(text, _)| text)
+        .map_err(|e| e.to_string())
 }
 
 /// Returns the full SiteAsset JSON: { schema, meta, ast }
@@ -925,6 +951,94 @@ $$
         assert_eq!(widget["name"], "tooltip");
     }
 
+    fn deep_text(v: &Value) -> String {
+        let mut s = v["text"].as_str().unwrap_or("").to_string();
+        for c in children(v) {
+            s.push_str(&deep_text(c));
+        }
+        s
+    }
+
+    #[test]
+    fn inputs_that_crashed_pulldown_cmark_0_13_4_parse() {
+        // pulldown-cmark 0.13.4 panicked in `into_offset_iter` on these
+        // (a list item holding a reference definition, then a tab-indented
+        // blank line). Fixed upstream in 0.13.6, which Cargo.toml now requires.
+        for md in ["+ [r]: /u\n\t   ", "- [r]: /u\n\t\t"] {
+            let (ast, _) = parse_body_with_diagnostics(md);
+            assert_eq!(ast[0]["t"], "list", "{md:?}");
+        }
+    }
+
+    #[test]
+    fn widget_nesting_is_capped_and_deeper_openers_are_literal() {
+        let depth = 40;
+        let md = format!(
+            "{}x{}
+",
+            ":[".repeat(depth),
+            "]{k}".repeat(depth)
+        );
+        let ast = parse_checked(&md);
+        let mut levels = 0;
+        let mut node = &ast[0]["children"][0];
+        while node["t"] == "widget" {
+            levels += 1;
+            node = &node["children"][0];
+        }
+        assert_eq!(levels, 32, "widgets nest at most 32 deep");
+        // The 8 extra openers survive as literal text in the innermost widget.
+        assert!(
+            deep_text(&ast[0]).contains(":[:[:[:[:[:[:[:[x"),
+            "{}",
+            deep_text(&ast[0])
+        );
+    }
+
+    #[test]
+    fn attribute_blocks_longer_than_the_cap_are_not_attributes() {
+        let long = "a".repeat(crate::parser::attrs::MAX_ATTR_BLOCK_LEN);
+        let ast = parse_checked(&format!(
+            ":[x]{{k t=\"{long}\"}}
+"
+        ));
+        assert_eq!(
+            ast[0]["children"][0]["t"], "text",
+            "over-long block is literal"
+        );
+        let ok = "a".repeat(100);
+        let ast = parse_checked(&format!(
+            ":[x]{{k t=\"{ok}\"}}
+"
+        ));
+        assert_eq!(ast[0]["children"][0]["t"], "widget");
+        assert_eq!(ast[0]["children"][0]["attrs"]["t"], ok);
+    }
+
+    #[test]
+    fn many_directives_keep_document_order() {
+        let md: String = (0..300)
+            .map(|i| {
+                format!(
+                    ":::d
+{i}
+:::
+
+p{i}
+
+"
+                )
+            })
+            .collect();
+        let ast = parse_checked(&md);
+        assert_eq!(ast.len(), 600);
+        for (i, pair) in ast.chunks(2).enumerate() {
+            assert_eq!(pair[0]["t"], "directive");
+            assert_eq!(deep_text(&pair[0]), i.to_string());
+            assert_eq!(deep_text(&pair[1]), format!("p{i}"));
+        }
+    }
+
     #[test]
     fn link_attrs_remainder() {
         let ast = parse_checked("[text](url){key=val} more\n");
@@ -1132,14 +1246,14 @@ $$
     }
 
     #[test]
-    fn legacy_helpers_parse_fence_info_and_attr_block_still_work() {
-        let (name, map) = crate::ast::parse_fence_info("python{execute=true #c1 .hl}");
+    fn attribute_helpers_parse_fence_info_and_tokens() {
+        let (name, attrs) =
+            crate::parser::attrs::parse_info_and_attrs("python{execute=true #c1 .hl}");
         assert_eq!(name, "python");
-        assert_eq!(map.get("execute"), Some(&json!(true)));
-        let flat = crate::event_filter::parse_attr_block("#x .y k=10");
-        assert_eq!(flat.get("k"), Some(&json!(10)));
+        assert_eq!(attrs.attrs.get("execute"), Some(&json!(true)));
+        assert_eq!(attrs.id.as_deref(), Some("c1"));
         assert_eq!(
-            crate::event_filter::tokenize_attrs("a='hello world' b=2"),
+            crate::parser::attrs::tokenize_attrs("a='hello world' b=2"),
             vec!["a=hello world", "b=2"]
         );
     }
@@ -1521,8 +1635,6 @@ $$
             "<my-el a=\"1\" b='2' c=d e>\n:::note\nx\n:::\n</my-el>\n",
             "<x-card/>\n:::note\nx\n:::\n",
             "</span>\n:::note\nx\n:::\n",
-            // A lone closing type-1 tag is still a type-7 start (matches pulldown-cmark)
-            "</pre>\n:::note\nx\n:::\n",
         ] {
             let ast = parse_checked(md);
             assert_eq!(ast.len(), 1, "{md:?} -> {ast:?}");
@@ -1531,6 +1643,11 @@ $$
             assert!(html.contains(":::note"), "{md:?} -> {html:?}");
             assert!(!html.contains("<!--"), "mask leaked: {html:?}");
         }
+        // CommonMark: type 7 excludes `pre`/`script`/`style`/`textarea`, so a
+        // lone `</pre>` line is paragraph text and the directive still opens.
+        let ast = parse_checked("</pre>\n:::note\nx\n:::\n");
+        assert_eq!(ast[0]["t"], "paragraph");
+        assert_eq!(ast[1]["t"], "directive");
     }
 
     #[test]

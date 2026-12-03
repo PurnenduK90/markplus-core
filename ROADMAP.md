@@ -16,8 +16,8 @@ This document outlines the current state of `markplus-core`, identifies areas fo
 
 ### Extensibility & Plugin Architecture
 - **Current State**: 
-  - Parser configurations (like enabling Tables or Math) are hardcoded inside `config::parser_options()`.
-  - Extensions like Math (`$`), Directives (`:::`), and Widgets (`:[]`) are handled via hardcoded regex passes or prepasses (`event_filter::directive_prepass`).
+  - The native parser (`src/parser/`, TASK-CORE-04) parses directives, widgets, math and attributes as first-class constructs; the syntax set is fixed (`ParseMode::{Compat, Canonical}` only changes diagnostics).
+  - Post-parse enrichment goes through `CorePlugin` (TASK-CORE-03).
 - **Goal**: 
   - Expose a programmable `ParseOptions` struct so consumers (like `markplus`) can dynamically toggle markdown parsing features at runtime.
   - Formalize an extensible plugin API. Allow consumers to register custom block/inline matchers that integrate directly into the event stream, rather than relying entirely on string masking and prepasses.
@@ -46,7 +46,7 @@ This document outlines the current state of `markplus-core`, identifies areas fo
 
 1. **Short-term**: Finalize the Wasm bundle optimization and evaluate `serde-wasm-bindgen`.
 2. **Medium-term**: Upgrade `yaml.rs` to support multi-line strings, which is a highly requested feature for frontmatter descriptions.
-3. **Long-term**: Design the Extensible Plugin API to replace the current `event_filter` masking hacks.
+3. **Long-term**: Decide whether runtime-toggleable syntax (`ParseOptions`) is worth giving up "same source, same AST" (PARSING_SPEC §1.1).
 
 ## 4. Architectural Strategy & Monetization
 

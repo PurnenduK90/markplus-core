@@ -137,6 +137,39 @@ allocating a new String. Useful for writing the AI-facing `.md` file.
 let body: &str = markplus_core::strip_frontmatter(&raw);
 ```
 
+### Parse modes
+
+Every `parse_*` function parses in `ParseMode::Compat`. `ParseMode::Canonical`
+returns the same AST plus a `canonical.*` warning for each legacy construct
+(alerts, indented code, raw HTML, wikilinks):
+
+```rust
+use markplus_core::{ParseMode, parse_document_with_mode};
+
+let out = parse_document_with_mode(&raw, ParseMode::Canonical)?;
+for d in &out.diagnostics {
+    eprintln!("{}: {}", d.code, d.message);
+}
+```
+
+`CompileOptions::with_parse_mode` selects the mode for `parse_document_with*`.
+
+### Converting to canonical MarkPlus
+
+```rust
+use markplus_core::{convert_document, normalize_asset, parse_document, to_canonical_markdown};
+
+// In one step: parse (Compat) → normalize → emit
+let (text, warnings) = convert_document(&raw)?;
+
+// Or step by step
+let mut asset = parse_document(&raw)?;
+let report = normalize_asset(&mut asset); // `normalize.html_kept` for HTML with no canonical form
+let text = to_canonical_markdown(&asset);
+```
+
+See `PARSING_SPEC.md` §6 for what is converted and the round-trip guarantee.
+
 ### Error handling
 
 ```rust
@@ -178,7 +211,8 @@ Import in JavaScript / TypeScript:
 import init, {
   get_ast,
   get_frontmatter,
-  get_document_json
+  get_document_json,
+  get_canonical_markdown
 } from './pkg/markplus_core.js';
 
 await init();
@@ -221,6 +255,11 @@ const site = JSON.parse(get_document_json(rawMarkdownText));
 // site.meta contains the parsed frontmatter JSON
 ```
 
+### `get_canonical_markdown(rawMd: string) → string`
+
+Convert legacy or mixed Markdown (wikilinks, alerts, indented code, `<kbd>`,
+`<mark>`, …) into canonical MarkPlus text (`convert_document`).
+
 ---
 
 ## 4. Architecture overview
@@ -233,6 +272,8 @@ markplus_core  (this crate)
 └── Exports:
     ├── parse_document()          → SiteAsset { schema, meta, ast }
     ├── parse_body()              → Vec<Value>
+    ├── parse_*_with_mode()       → Compat / Canonical diagnostics
+    ├── convert_document()        → canonical MarkPlus text
     ├── strip_frontmatter()       → &str
     └── [wasm] get_ast()
         [wasm] get_document_json()

@@ -109,17 +109,10 @@ fn node_range(v: &Value) -> Option<(u64, u64)> {
     Some((r.first()?.as_u64()?, r.get(1)?.as_u64()?))
 }
 
-/// A structural range violation: `overlap` is how many bytes the node sticks out of its
-/// parent, or overlaps its previous sibling.
-struct RangeViolation {
-    message: String,
-    overlap: u64,
-}
-
 /// Collect structural range violations: a child range outside its parent's range, or a sibling
 /// starting before the previous sibling ends (`_cell` / `_def_*` pseudo-nodes are exempt from
 /// the sibling rule).
-fn collect_range_structure(val: &Value, parent: Option<(u64, u64)>, out: &mut Vec<RangeViolation>) {
+fn collect_range_structure(val: &Value, parent: Option<(u64, u64)>, out: &mut Vec<String>) {
     match val {
         Value::Array(items) => {
             let mut prev_end = 0u64;
@@ -127,13 +120,10 @@ fn collect_range_structure(val: &Value, parent: Option<(u64, u64)>, out: &mut Ve
                 if let Some((start, end)) = node_range(item) {
                     let pseudo = item["t"].as_str().is_some_and(|t| t.starts_with('_'));
                     if !pseudo && start < prev_end {
-                        out.push(RangeViolation {
-                            message: format!(
-                                "sibling {} [{start},{end}] overlaps previous sibling ending at {prev_end}",
-                                item["t"]
-                            ),
-                            overlap: prev_end - start,
-                        });
+                        out.push(format!(
+                            "sibling {} [{start},{end}] overlaps previous sibling ending at {prev_end}",
+                            item["t"]
+                        ));
                     }
                     prev_end = prev_end.max(end);
                 }
@@ -145,10 +135,7 @@ fn collect_range_structure(val: &Value, parent: Option<(u64, u64)>, out: &mut Ve
             if let (Some((ps, pe)), Some((s, e))) = (parent, own)
                 && (s < ps || e > pe)
             {
-                out.push(RangeViolation {
-                    message: format!("{} [{s},{e}] outside parent [{ps},{pe}]", val["t"]),
-                    overlap: ps.saturating_sub(s).max(e.saturating_sub(pe)),
-                });
+                out.push(format!("{} [{s},{e}] outside parent [{ps},{pe}]", val["t"]));
             }
             for (key, child) in obj {
                 if key != "range" && (child.is_array() || child.is_object()) {
@@ -160,39 +147,11 @@ fn collect_range_structure(val: &Value, parent: Option<(u64, u64)>, out: &mut Ve
     }
 }
 
-fn contains_node(val: &Value, t: &str) -> bool {
-    match val {
-        Value::Array(items) => items.iter().any(|v| contains_node(v, t)),
-        Value::Object(obj) => {
-            obj.get("t").and_then(Value::as_str) == Some(t)
-                || obj.values().any(|v| contains_node(v, t))
-        }
-        _ => false,
-    }
-}
-
-/// Known, documented range quirks that are not MarkPlus bugs (or are tracked separately):
-/// 1. pulldown-cmark reports nested list ranges one byte early when a list item is opened after
-///    a tab (`- 1.\n\t1.`); the overlap is always a single byte.
-/// 2. Directives inside a definition-list body (`Term\n:\n :::x\n:::`) are not yet treated as
-///    container-scoped by the directive pre-pass.
-fn is_known_range_quirk(input: &str, ast: &Value, v: &RangeViolation) -> bool {
-    let tab_list_quirk = input.contains('\t') && v.overlap <= 1;
-    let deflist_directive = contains_node(ast, "definition_list") && input.contains(":::");
-    tab_list_quirk || deflist_directive
-}
-
 fn assert_range_structure(input: &str, ast: &Value, context: &str) {
     let mut violations = Vec::new();
     collect_range_structure(ast, None, &mut violations);
-    if let Some(v) = violations
-        .iter()
-        .find(|v| !is_known_range_quirk(input, ast, v))
-    {
-        panic!(
-            "range structure violation in {context}: {}\ninput: {input:?}\nAST: {ast}",
-            v.message
-        );
+    if let Some(v) = violations.first() {
+        panic!("range structure violation in {context}: {v}\ninput: {input:?}\nAST: {ast}");
     }
 }
 

@@ -23,7 +23,8 @@ target.
 | **Platform sovereign** | Compiles to native (Tauri, CLI) and WebAssembly (browser/PWA) from one codebase |
 | **Versioned AST** | JSON output carries `{ "major": 2, "minor": 0 }` so renderers can detect incompatible shapes |
 | **Frontmatter** | YAML frontmatter extracted and serialised to JSON (works natively and on Wasm) |
-| **All pulldown-cmark extensions** | Tables, footnotes, strikethrough, task lists, math, GFM alerts, definition lists, superscript/subscript |
+| **Native parser** | CommonMark 0.31.2 + GFM (tables, task lists, strikethrough, extended autolinks), footnotes, math, alerts, definition lists, superscript/subscript; exact byte ranges, linear time, no `pulldown-cmark` at runtime |
+| **Compat & Canonical modes** | Legacy syntax (`[[wikilinks]]`, `> [!NOTE]`, indented code, raw HTML) always parses; `ParseMode::Canonical` adds a warning for each |
 | **Data File Parsers** | Parse `.csv`, `.json`, and `.yaml` directly into Markdown Table/Definition List AST nodes |
 | **Media File Parsers** | Parse Source Code and Mermaid (`.mmd`) files into Fenced Code Block AST nodes |
 | **Unified attributes** | Consistent `{ #id .class key=val }` across headings, fenced blocks, directives, widgets, links, and images |
@@ -43,9 +44,17 @@ markplus_core/
 │   └── ast-reference.md  ← Markdown → AST node reference
 └── src/
     ├── lib.rs            ← Public API (native + Wasm exports)
-    ├── config.rs         ← Parser options
-    ├── event_filter.rs   ← Frontmatter, directive prepass, unified inline/attr transforms
-    ├── ast.rs            ← Stack-based AST builder
+    ├── parser/           ← Native parser (see PARSING_SPEC.md)
+    │   ├── block.rs      ← Containers, leaf blocks, `:::` directives, tables, definition lists
+    │   ├── inline.rs     ← Inlines, widgets, `{…}` attributes, wikilinks, autolinks
+    │   ├── ast.rs        ← AST builder (no recursion) and Canonical-mode warnings
+    │   ├── attrs.rs      ← `{ #id .class k=v }` and info-string parsing
+    │   └── frontmatter.rs← BOM / YAML frontmatter split
+    ├── normalize.rs      ← Compat → canonical AST (`normalize_asset`)
+    ├── canonical.rs      ← AST → canonical MarkPlus text (`to_canonical_markdown`)
+    ├── depth.rs          ← AST nesting cap (48 levels)
+    ├── diagnostics.rs    ← Non-fatal warnings
+    ├── plugin.rs         ← CorePlugin trait and registry
     ├── yaml.rs           ← YAML file parser (and frontmatter engine)
     ├── json.rs           ← SiteAsset wire format & validation / JSON parser
     ├── csv.rs            ← CSV file parser
@@ -82,12 +91,18 @@ let output = parse_document_with_diagnostics(raw_md)?;
 
 // Pre-stripped body only
 let ast = parse_body(body_str);
+
+// Canonical mode: the same AST, plus a `canonical.*` warning per legacy construct
+let checked = markplus_core::parse_document_with_mode(raw_md, markplus_core::ParseMode::Canonical)?;
+
+// Legacy / mixed Markdown → canonical MarkPlus text (PARSING_SPEC.md §6)
+let (canonical, warnings) = markplus_core::convert_document(raw_md)?;
 ```
 
 ### WebAssembly (JavaScript)
 
 ```js
-import init, { get_ast, get_frontmatter, get_document_json } from './pkg/markplus_core.js';
+import init, { get_ast, get_frontmatter, get_document_json, get_canonical_markdown } from './pkg/markplus_core.js';
 await init();
 
 // Plain markdown body → AST array JSON string
@@ -98,6 +113,9 @@ const yaml = get_frontmatter(rawMarkdown);
 
 // Raw markdown (with frontmatter) → full SiteAsset JSON string (including parsed meta!)
 const site = JSON.parse(get_document_json(rawMarkdown));
+
+// Legacy / mixed Markdown → canonical MarkPlus text
+const canonical = get_canonical_markdown(rawMarkdown);
 ```
 
 ---

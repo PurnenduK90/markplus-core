@@ -1,0 +1,28 @@
+# Known spec-conformance failures. Format: <suite>:<number> <reason> -- <note>
+# Reasons: bug | markplus-deviation | not-implemented | renderer | untriaged
+# Regenerate with MARKPLUS_SPEC_BLESS=1 (keeps reasons/notes of entries that still fail).
+commonmark:118 markplus-deviation -- fenced/indented `raw` trims trailing whitespace (PARSING_SPEC 4.3)
+commonmark:129 markplus-deviation -- fenced `raw` trims trailing blank lines (PARSING_SPEC 4.3)
+commonmark:318 markplus-deviation -- fenced `raw` trims trailing blank lines (PARSING_SPEC 4.3)
+commonmark:548 markplus-deviation -- `[[…]]` is a wikilink in Compat mode (PARSING_SPEC 5)
+commonmark:559 markplus-deviation -- `[[…]]` is a wikilink in Compat mode, before reference links (PARSING_SPEC 5)
+commonmark:590 markplus-deviation -- `![[…]]` is a wikilink image in Compat mode (PARSING_SPEC 5)
+commonmark:608 markplus-deviation -- GFM extended autolinks are on (the example expects plain CommonMark)
+commonmark:611 markplus-deviation -- GFM extended autolinks are on (the example expects plain CommonMark)
+commonmark:612 markplus-deviation -- GFM extended autolinks are on (the example expects plain CommonMark)
+gfm:652 renderer -- GFM tagfilter is an HTML-output concern, not a parser one
+footnotes:16 markplus-deviation -- GFM extended autolinks are on (a bare URL in text becomes a link)
+math:4 markplus-deviation -- `$$` display math is a block-level math_block and splits the paragraph (PARSING_SPEC 4.9)
+math:16 markplus-deviation -- `$$` display math is a block-level math_block and splits the paragraph (PARSING_SPEC 4.9)
+math:17 markplus-deviation -- `$$` display math is a block-level math_block and splits the paragraph (PARSING_SPEC 4.9)
+math:21 markplus-deviation -- `$$` display math is a block-level math_block and splits the paragraph (PARSING_SPEC 4.9)
+math:23 markplus-deviation -- `$$` display math is a block-level math_block and splits the paragraph (PARSING_SPEC 4.9)
+math:24 markplus-deviation -- `$$` display math is a block-level math_block and splits the paragraph (PARSING_SPEC 4.9)
+math:34 markplus-deviation -- `$$` display math is a block-level math_block and splits the paragraph (PARSING_SPEC 4.9)
+math:37 markplus-deviation -- `$$` display math is a block-level math_block and splits the paragraph (PARSING_SPEC 4.9)
+strikethrough:6 markplus-deviation -- single `~x~` is subscript, not strikethrough (PARSING_SPEC 5)
+strikethrough:7 markplus-deviation -- single `~x~` is subscript, not strikethrough (PARSING_SPEC 5)
+strikethrough:9 markplus-deviation -- single `~x~` is subscript, not strikethrough (PARSING_SPEC 5)
+strikethrough:15 markplus-deviation -- single `~x~` is subscript, not strikethrough (PARSING_SPEC 5)
+strikethrough:16 markplus-deviation -- single `~x~` is subscript, not strikethrough (PARSING_SPEC 5)
+wikilinks:5 markplus-deviation -- GFM extended autolinks are on (a bare URL in text becomes a link)

@@ -36,6 +36,7 @@ use serde_json::{Map, Value};
 
 use crate::diagnostics::Diagnostic;
 use crate::json::SiteAsset;
+use crate::parser::ParseMode;
 
 /// Default maximum nesting depth for plugins that resolve transitive references (e.g., `:::include`).
 pub const DEFAULT_MAX_INCLUDE_DEPTH: usize = 16;
@@ -93,6 +94,8 @@ pub struct CompileOptions {
     /// Nesting depth of the current compilation: `0` for the top-level document, incremented by
     /// [`CompileOptions::nested`] each time a plugin compiles an included document.
     pub include_depth: usize,
+    /// Which syntax the parser accepts ([`ParseMode::Compat`] by default).
+    pub parse_mode: ParseMode,
 }
 
 impl Default for CompileOptions {
@@ -102,6 +105,7 @@ impl Default for CompileOptions {
             root_dir: None,
             max_include_depth: DEFAULT_MAX_INCLUDE_DEPTH,
             include_depth: 0,
+            parse_mode: ParseMode::Compat,
         }
     }
 }
@@ -130,8 +134,14 @@ impl CompileOptions {
         self
     }
 
+    /// Set the parse mode ([`ParseMode::Canonical`] warns about legacy syntax).
+    pub fn with_parse_mode(mut self, mode: ParseMode) -> Self {
+        self.parse_mode = mode;
+        self
+    }
+
     /// Options for compiling a document nested inside this one (e.g. an `:::include` target):
-    /// same root and limits, `include_depth + 1`, and no source path (set it with
+    /// same root, limits and parse mode, `include_depth + 1`, and no source path (set it with
     /// [`Self::with_source_path`]).
     ///
     /// Returns an unnamed [`PluginError`] (attributed by the registry) once the nested depth
@@ -149,6 +159,7 @@ impl CompileOptions {
             root_dir: self.root_dir.clone(),
             max_include_depth: self.max_include_depth,
             include_depth: depth,
+            parse_mode: self.parse_mode,
         })
     }
 }
