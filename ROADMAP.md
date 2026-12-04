@@ -34,13 +34,13 @@ This document reflects the state of `markplus-core` as of **`v2.0.0`** (native $
 
 ## 3. Language, Frontmatter & Data Ingestion
 
-### 3.1 Open Specification Refinements (`PARSING_SPEC.md`)
+### 3.1 Open Specification Refinements (`docs/parsing-spec.md`)
 - Finalize the nested colon-count closer rule (`::::outer` enclosing unclosed `:::inner` closed by `::::`).
 - Decide whether GFM extended autolinks (`www.`, bare emails) remain unconditionally active or configurable while preserving deterministic defaults.
 
 ### 3.2 YAML Frontmatter & Structured Data Expansion
-- **Current State:** `src/yaml.rs` is a lightweight, WASM-safe frontmatter parser supporting nested block mappings, block/flow lists, comments, escaped strings, booleans, numbers, and `null` (`MAX_YAML_DEPTH = 48`).
-- **Goal:** Add YAML block literal/folded scalars (`|` and `>`) for multi-line frontmatter descriptions, and expose `parse_yaml_data_to_ast` / `read_yaml_data_as_ast` mirroring `parse_json_data_to_ast`.
+- **Current State:** `src/yaml.rs` is a lightweight, WASM-safe frontmatter parser supporting nested block mappings, block/flow lists (including lists at their key's indent), block scalars (`|`, `>` with chomping), comments, escaped strings, booleans, numbers, and `null` (`MAX_YAML_DEPTH = 48`).
+- **Goal:** Expose `parse_yaml_data_to_ast` / `read_yaml_data_as_ast` mirroring `parse_json_data_to_ast`; consider non-empty flow maps (`{a: 1}`).
 - **Diagnostics:** Include 1-indexed `line` and `column` positions on `CompileError::InvalidFrontmatter` and `Diagnostic`.
 
 ### 3.3 Modular Data Ingestion Sub-Crates & Feature Flags

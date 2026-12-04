@@ -36,12 +36,13 @@ markplus-core/
 ├── docs/
 │   ├── usage.md             ← User guide (Rust API, ParseMode, plugins, data helpers, WASM)
 │   ├── ast-reference.md     ← Complete 31-node MarkPlus AST v2.0 reference
-│   └── developer-guide.md   ← Internal pipeline, invariants, plugin authoring & test suites
+│   ├── developer-guide.md   ← Internal pipeline, invariants, plugin authoring & test suites
+│   └── parsing-spec.md      ← Normative parsing specification
 ├── schema/
 │   └── markplus-ast.v2.0.schema.json ← Formal JSON Schema 2020-12 contract
 ├── src/
 │   ├── lib.rs               ← Public API (native + Wasm exports)
-│   ├── parser/              ← Native O(N) block & inline parser (see ../PARSING_SPEC.md)
+│   ├── parser/              ← Native O(N) block & inline parser (see docs/parsing-spec.md)
 │   │   ├── mod.rs           ← Pipeline orchestration & ParseMode
 │   │   ├── frontmatter.rs   ← Zero-copy BOM / YAML frontmatter split
 │   │   ├── block.rs         ← BlockTree arena, `:::` directives, tables, definition lists
@@ -146,6 +147,7 @@ const canonical = get_canonical_markdown(rawMarkdown);
 
 - [`docs/usage.md`](docs/usage.md) — User guide (Rust API, `ParseMode`, diagnostics, plugins, data helpers, and WASM)
 - [`docs/ast-reference.md`](docs/ast-reference.md) — Complete 31-node MarkPlus AST `v2.0` reference
+- [`docs/parsing-spec.md`](docs/parsing-spec.md) — Normative syntax → AST mapping, limits, Compat → Canonical conversion, and every intentional difference from CommonMark
 - [`docs/developer-guide.md`](docs/developer-guide.md) — Internal compiler pipeline, invariants, `CorePlugin` authoring, and test suites
 - [`schema/markplus-ast.v2.0.schema.json`](schema/markplus-ast.v2.0.schema.json) — Formal JSON Schema 2020-12 contract
 - [`schema/CHANGELOG.md`](schema/CHANGELOG.md) — Schema versioning history and breaking-change policy

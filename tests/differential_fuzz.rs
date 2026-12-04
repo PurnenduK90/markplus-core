@@ -7,7 +7,7 @@
 //! normalization.
 //!
 //! `pulldown-cmark` is a dev-dependency used only as this oracle. Every
-//! intentional divergence is listed in `PARSING_SPEC.md` §7 and skipped here by
+//! intentional divergence is listed in `docs/parsing-spec.md` §7 and skipped here by
 //! a named rule (`deviation_reason`); at most a quarter of inputs may be skipped.
 
 mod support {
@@ -135,7 +135,7 @@ fn ours(md: &str) -> String {
 }
 
 /// Applies documented deviations to both sides before comparing:
-/// - PARSING_SPEC 4.3: code-block `raw` trims trailing whitespace.
+/// - parsing-spec 4.3: code-block `raw` trims trailing whitespace.
 /// - Oracle renderer quirk: `pulldown_cmark::html` cuts the language class at
 ///   the first space only, so a tab stays in `language-…`; MarkPlus `name` ends
 ///   at any whitespace (the CommonMark "first word" of the info string).
@@ -192,7 +192,7 @@ fn minimize(mut parts: Vec<&'static str>) -> Vec<&'static str> {
 
 #[test]
 fn harness_detects_a_known_deviation() {
-    // Inline `$$` display math is hoisted to a block (PARSING_SPEC 4.9), so the
+    // Inline `$$` display math is hoisted to a block (parsing-spec 4.9), so the
     // harness must report a difference here; otherwise it is comparing nothing.
     assert!(differs(&["a $$x$$ b\n"]));
     assert!(!differs(&["# t\n\n- a\n- *b*\n"]));
@@ -244,10 +244,10 @@ fn differential_fuzz_plain_markdown_matches_pulldown_cmark() {
 }
 
 /// Inputs that hit an intentional difference from `pulldown-cmark`
-/// (PARSING_SPEC.md §7), named by the rule that explains them.
+/// (docs/parsing-spec.md §7), named by the rule that explains them.
 fn deviation_reason(md: &str) -> Option<&'static str> {
     if md.contains("[[") {
-        // Compat syntax: `[[target]]` is a wikilink (PARSING_SPEC §5).
+        // Compat syntax: `[[target]]` is a wikilink (parsing-spec §5).
         return Some("wikilink");
     }
     if support::divergence::spec_over_pulldown(md) {

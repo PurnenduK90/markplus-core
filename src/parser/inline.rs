@@ -46,7 +46,7 @@ const NIL: usize = usize::MAX;
 const LINK_MAX_NESTED_PARENS: usize = 32;
 const MATH_BRACE_CONTEXT_MAX_NESTING: usize = 25;
 /// Maximum nesting of inline widgets `:[ :[ … ] ]`; a deeper `:[` is an
-/// ordinary bracket (PARSING_SPEC.md §1.5).
+/// ordinary bracket (docs/parsing-spec.md §1.5).
 const MAX_WIDGET_DEPTH: usize = 32;
 
 // ── Document-wide context ───────────────────────────────────────────────

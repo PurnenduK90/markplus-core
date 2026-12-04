@@ -63,7 +63,7 @@ raw_md (&str)
 | `src/plugin.rs` | `CorePlugin`, `CorePluginRegistry`, `CompileOptions`, `DiagnosticSink`, and `validate_plugin_output` |
 | `src/normalize.rs` | `normalize_asset` (`Compat` AST → canonical MarkPlus AST) and safe HTML tag/tree converters |
 | `src/canonical.rs` | `to_canonical_markdown` deterministic MarkPlus printer with context-sensitive escaping |
-| `src/yaml.rs` | Dependency-free, WASM-safe YAML frontmatter parser (`MAX_YAML_DEPTH = 48`) |
+| `src/yaml.rs` | Dependency-free, WASM-safe YAML frontmatter parser: block maps/lists, flow lists, block scalars (`MAX_YAML_DEPTH = 48`); subset in `docs/parsing-spec.md` §1 |
 | `src/json.rs` | `SiteAsset`, `SchemaVersion`, structural v2.0 validator, and JSON → `table`/`definition_list` converter |
 | `src/csv.rs` | Native CSV → `table` AST converter (`CsvReadOptions`) |
 | `src/code.rs` | Native source-file extension mapper (46 extensions) → `fenced` AST helper |

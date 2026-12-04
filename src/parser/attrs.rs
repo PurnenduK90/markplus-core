@@ -13,7 +13,7 @@
 //    limitations under the License.
 
 //! Unified `{ #id .class key=val }` attribute syntax, extension names, and
-//! fence / directive / widget info strings (PARSING_SPEC.md §3).
+//! fence / directive / widget info strings (docs/parsing-spec.md §3).
 
 use serde_json::{Map, Value};
 

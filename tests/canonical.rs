@@ -313,7 +313,7 @@ fn random_inputs_round_trip() {
     );
 }
 
-/// ASTs that cannot be written back unchanged (PARSING_SPEC §6):
+/// ASTs that cannot be written back unchanged (parsing-spec §6):
 /// - raw HTML kept by normalization (`normalize.html_kept`): inline HTML at
 ///   the start of a paragraph line opens an HTML block when written at a
 ///   block start;

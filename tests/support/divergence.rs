@@ -1,5 +1,5 @@
 //! Inputs where the MarkPlus parser intentionally differs from
-//! `pulldown-cmark` in block structure (PARSING_SPEC.md §7), used by
+//! `pulldown-cmark` in block structure (docs/parsing-spec.md §7), used by
 //! `differential_fuzz.rs`. The rules were found by comparing the native
 //! parser with the former `pulldown-cmark`-based layer (TASK-CORE-04).
 
@@ -109,7 +109,7 @@ pub fn random_divergence_reason(md: &str) -> Option<&'static str> {
         // or `    :::` whatever the prefix is (even a marker that opens a new
         // container, which is then dropped). The native parser closes a
         // directive only at its own level, like a closing code fence
-        // (PARSING_SPEC 4.4); see the unit tests in `parser::block`.
+        // (parsing-spec 4.4); see the unit tests in `parser::block`.
         return Some("directive close after a container prefix");
     }
     None

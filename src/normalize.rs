@@ -12,7 +12,7 @@
 //    See the License for the specific language governing permissions and
 //    limitations under the License.
 
-//! Compat → Canonical AST normalization (TASK-CORE-05, PARSING_SPEC.md §6).
+//! Compat → Canonical AST normalization (TASK-CORE-05, docs/parsing-spec.md §6).
 //!
 //! [`normalize_asset`] rewrites the legacy constructs that `ParseMode::Compat`
 //! accepts into canonical MarkPlus nodes, in place:

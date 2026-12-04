@@ -24,7 +24,7 @@
 //!   parsers and the zero-copy BOM / frontmatter split.
 //!
 //! Normative grammar, resource limits, and intentional deviations from
-//! CommonMark and `pulldown-cmark` are specified in `PARSING_SPEC.md`.
+//! CommonMark and `pulldown-cmark` are specified in `docs/parsing-spec.md`.
 
 mod ast;
 pub(crate) mod attrs;
@@ -53,7 +53,7 @@ fn block_skeleton(src: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Which syntax diagnostics the parser emits (`PARSING_SPEC.md` §1.4).
+/// Which syntax diagnostics the parser emits (`docs/parsing-spec.md` §1.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParseMode {
     /// Full CommonMark/GFM plus MarkPlus, including legacy forms

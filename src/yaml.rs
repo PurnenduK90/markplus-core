@@ -16,8 +16,10 @@
 //!
 //! Replaces `serde_yml` to eliminate heavy dependencies and unify native/WASM behaviour.
 //! Supports scalars (strings, quoted strings with escapes, ints, floats, bools, nulls, dates),
-//! `#` comments, block lists, flow lists (including nested and empty `[]`), and nested objects,
-//! with bounded nesting depth (`MAX_YAML_DEPTH`) for WASM stack safety.
+//! `#` comments, block maps and lists (including a list at its key's own indent), flow lists
+//! (including nested and empty `[]`), the empty flow map `{}`, and block scalars (`|` literal,
+//! `>` folded, with `-`/`+` chomping and an optional indentation digit), with bounded nesting
+//! depth (`MAX_YAML_DEPTH`) for WASM stack safety.
 
 use crate::CompileError;
 use crate::depth::MAX_NESTING_DEPTH;
@@ -32,20 +34,17 @@ pub(crate) fn parse_yaml_frontmatter(raw: Option<&str>) -> Result<Option<Value>,
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let non_empty: Vec<&str> = raw
-        .lines()
-        .filter(|line| {
-            let t = line.trim();
-            !t.is_empty() && !t.starts_with('#')
-        })
-        .collect();
-    if non_empty.is_empty() {
+    // Every line is kept: a block scalar's content may hold blank lines and
+    // lines starting with `#`. Elsewhere such lines are skipped.
+    let lines: Vec<&str> = raw.lines().collect();
+    if next_significant(&lines, 0).is_none() {
         return Ok(None);
     }
 
     let mut idx = 0;
-    match parse_block(&non_empty, &mut idx, 0, 0) {
-        Some(Value::Object(map)) if idx == non_empty.len() => {
+    let parsed = parse_block(&lines, &mut idx, 0, 0, false);
+    match parsed {
+        Some(Value::Object(map)) if next_significant(&lines, idx).is_none() => {
             if map.is_empty() {
                 Ok(None)
             } else {
@@ -56,11 +55,28 @@ pub(crate) fn parse_yaml_frontmatter(raw: Option<&str>) -> Result<Option<Value>,
     }
 }
 
+/// Index of the first line at or after `from` that is neither blank nor a
+/// whole-line `#` comment.
+fn next_significant(lines: &[&str], from: usize) -> Option<usize> {
+    (from..lines.len()).find(|&i| {
+        let t = lines[i].trim();
+        !t.is_empty() && !t.starts_with('#')
+    })
+}
+
+fn is_list_item(trimmed: &str) -> bool {
+    trimmed == "-" || trimmed.starts_with("- ")
+}
+
+/// Parses the block of lines at `current_indent`. With `items_only`, the
+/// block is a list written at its key's own indent (`tags:` then `- a`), and
+/// it ends at the first line that is not a list item.
 fn parse_block(
     lines: &[&str],
     idx: &mut usize,
     current_indent: usize,
     depth: usize,
+    items_only: bool,
 ) -> Option<Value> {
     if depth > MAX_YAML_DEPTH {
         return None;
@@ -70,69 +86,42 @@ fn parse_block(
     let mut list = Vec::new();
     let mut is_list: Option<bool> = None;
 
-    while let Some(&line) = lines.get(*idx) {
+    while let Some(i) = next_significant(lines, *idx) {
+        let line = lines[i];
         if line.starts_with('\t') {
             return None;
         }
         let indent = get_indent(line);
         if indent < current_indent {
+            *idx = i;
             break;
         }
         if indent > current_indent {
             return None;
         }
-
-        *idx += 1;
         let trimmed = line[indent..].trim_end();
+        if items_only && !is_list_item(trimmed) {
+            *idx = i;
+            break;
+        }
+        *idx = i + 1;
 
-        if trimmed == "-" || trimmed.starts_with("- ") {
+        if is_list_item(trimmed) {
             if is_list == Some(false) {
                 return None;
             }
             is_list = Some(true);
-            let val_str = trimmed.strip_prefix('-').unwrap_or("").trim();
-            if val_str.is_empty() {
-                if let Some(&next) = lines.get(*idx) {
-                    if next.starts_with('\t') {
-                        return None;
-                    }
-                    let next_ind = get_indent(next);
-                    if next_ind > current_indent {
-                        let v = parse_block(lines, idx, next_ind, depth + 1)?;
-                        list.push(v);
-                    } else {
-                        list.push(Value::Null);
-                    }
-                } else {
-                    list.push(Value::Null);
-                }
-            } else {
-                list.push(parse_scalar(val_str, depth + 1)?);
-            }
+            let val = trimmed.strip_prefix('-').unwrap_or("").trim();
+            list.push(parse_value(lines, idx, val, current_indent, depth, false)?);
         } else if let Some((raw_key, val)) = split_key_val(trimmed) {
             if is_list == Some(true) {
                 return None;
             }
             is_list = Some(false);
             let key = parse_key(raw_key)?;
-            if val.is_empty() {
-                if let Some(&next) = lines.get(*idx) {
-                    if next.starts_with('\t') {
-                        return None;
-                    }
-                    let next_ind = get_indent(next);
-                    if next_ind > current_indent {
-                        let v = parse_block(lines, idx, next_ind, depth + 1)?;
-                        map.insert(key, v);
-                    } else {
-                        map.insert(key, Value::Null);
-                    }
-                } else {
-                    map.insert(key, Value::Null);
-                }
-            } else {
-                map.insert(key, parse_scalar(val, depth + 1)?);
-            }
+            let same_indent_list = !items_only;
+            let v = parse_value(lines, idx, val, current_indent, depth, same_indent_list)?;
+            map.insert(key, v);
         } else {
             return None;
         }
@@ -143,6 +132,175 @@ fn parse_block(
         Some(false) => Some(Value::Object(map)),
         None => None,
     }
+}
+
+/// The value after `key:` or `-` on a line at `indent`: a block scalar, an
+/// inline scalar, or (when `val` is empty) a nested block on the following
+/// lines, a list at the same indent (if `same_indent_list`), or null.
+fn parse_value(
+    lines: &[&str],
+    idx: &mut usize,
+    val: &str,
+    indent: usize,
+    depth: usize,
+    same_indent_list: bool,
+) -> Option<Value> {
+    if let Some(header) = BlockScalarHeader::parse(val) {
+        return Some(Value::String(parse_block_scalar(
+            lines, idx, indent, header,
+        )));
+    }
+    if !val.is_empty() {
+        return parse_scalar(val, depth + 1);
+    }
+    let Some(next_i) = next_significant(lines, *idx) else {
+        return Some(Value::Null);
+    };
+    let next = lines[next_i];
+    if next.starts_with('\t') {
+        return None;
+    }
+    let next_ind = get_indent(next);
+    if next_ind > indent {
+        parse_block(lines, idx, next_ind, depth + 1, false)
+    } else if next_ind == indent && same_indent_list && is_list_item(next[next_ind..].trim_end()) {
+        parse_block(lines, idx, indent, depth + 1, true)
+    } else {
+        Some(Value::Null)
+    }
+}
+
+/// How a block scalar treats its final line break and trailing empty lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Chomp {
+    /// `-`: no final line break.
+    Strip,
+    /// Default: one final line break.
+    Clip,
+    /// `+`: the final line break and every trailing empty line.
+    Keep,
+}
+
+/// A block scalar header: `|` or `>`, then at most one chomping indicator
+/// and one indentation digit (1–9) in either order, then an optional comment.
+#[derive(Debug, Clone, Copy)]
+struct BlockScalarHeader {
+    folded: bool,
+    chomp: Chomp,
+    indent: Option<usize>,
+}
+
+impl BlockScalarHeader {
+    fn parse(val: &str) -> Option<Self> {
+        let head = match val.find(" #") {
+            Some(p) => val[..p].trim_end(),
+            None => val,
+        };
+        let mut chars = head.chars();
+        let folded = match chars.next()? {
+            '|' => false,
+            '>' => true,
+            _ => return None,
+        };
+        let mut chomp = None;
+        let mut indent = None;
+        for c in chars {
+            match c {
+                '-' | '+' if chomp.is_none() => {
+                    chomp = Some(if c == '-' { Chomp::Strip } else { Chomp::Keep });
+                }
+                '1'..='9' if indent.is_none() => indent = c.to_digit(10).map(|d| d as usize),
+                _ => return None,
+            }
+        }
+        Some(Self {
+            folded,
+            chomp: chomp.unwrap_or(Chomp::Clip),
+            indent,
+        })
+    }
+}
+
+/// Reads a block scalar's content lines, which follow the header on a line
+/// at `parent_indent` and are indented further. The content indent is the
+/// header's digit (relative to `parent_indent`) or that of the first
+/// non-empty line. Lines made only of spaces count as empty.
+fn parse_block_scalar(
+    lines: &[&str],
+    idx: &mut usize,
+    parent_indent: usize,
+    header: BlockScalarHeader,
+) -> String {
+    let mut content_indent = header.indent.map(|d| parent_indent + d);
+    let mut texts: Vec<&str> = Vec::new();
+    let mut i = *idx;
+    while let Some(&line) = lines.get(i) {
+        if line.trim_start_matches(' ').is_empty() {
+            texts.push("");
+            i += 1;
+            continue;
+        }
+        let ind = get_indent(line);
+        let ci = *content_indent.get_or_insert(ind);
+        if ind <= parent_indent || ind < ci {
+            break;
+        }
+        texts.push(&line[ci..]);
+        i += 1;
+    }
+    *idx = i;
+
+    let body_len = texts
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(0, |p| p + 1);
+    let trailing = texts.len() - body_len;
+    let body = &texts[..body_len];
+    let mut out = if header.folded {
+        fold_lines(body)
+    } else {
+        body.join("\n")
+    };
+    if !body.is_empty() && header.chomp != Chomp::Strip {
+        out.push('\n');
+    }
+    if header.chomp == Chomp::Keep {
+        out.push_str(&"\n".repeat(trailing));
+    }
+    out
+}
+
+/// Joins folded (`>`) content lines: a line break between two non-empty,
+/// not more-indented lines becomes a space; empty lines and more-indented
+/// lines keep their line breaks.
+fn fold_lines(body: &[&str]) -> String {
+    let more_indented = |l: &str| l.starts_with([' ', '\t']);
+    let mut out = String::new();
+    for (i, &line) in body.iter().enumerate() {
+        if i == 0 {
+            out.push_str(line);
+            continue;
+        }
+        let prev = body[i - 1];
+        if line.is_empty() {
+            // The break before the first empty line folds away when it sits
+            // between ordinary text lines; each empty line then gives one `\n`.
+            let next_text = body[i + 1..].iter().find(|l| !l.is_empty());
+            let folds = !prev.is_empty()
+                && !more_indented(prev)
+                && next_text.is_some_and(|n| !more_indented(n));
+            if !folds {
+                out.push('\n');
+            }
+        } else if prev.is_empty() || more_indented(prev) || more_indented(line) {
+            out.push('\n');
+            out.push_str(line);
+        } else {
+            out.push(' ');
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 fn get_indent(s: &str) -> usize {
@@ -200,6 +358,8 @@ fn parse_scalar(s: &str, depth: usize) -> Option<Value> {
         Some(Value::Bool(false))
     } else if s == "null" || s == "~" {
         Some(Value::Null)
+    } else if s == "{}" {
+        Some(Value::Object(Map::new()))
     } else if s.starts_with('"') {
         if s.len() < 2 || !s.ends_with('"') {
             return None;
@@ -369,5 +529,76 @@ bare_item_list:
             parse_yaml_frontmatter(Some("# comment only\n\n")).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn list_at_its_key_indent_and_empty_flow_map_parse() {
+        // `tags:` followed by `- a` at the same indent (the Obsidian / Jekyll style).
+        let raw = "tags:\n- a\n- b\ntitle: T\nnested:\n  items:\n  - x\n  -\n    k: v\n  after: 1\nempty: {}\n";
+        assert_eq!(
+            parse_yaml_frontmatter(Some(raw)).unwrap(),
+            Some(json!({
+                "tags": ["a", "b"],
+                "title": "T",
+                "nested": { "items": ["x", { "k": "v" }], "after": 1 },
+                "empty": {}
+            }))
+        );
+        // A same-indent list still cannot be mixed into a list of its own.
+        assert!(parse_yaml_frontmatter(Some("a:\n- 1\n  b: 2\n")).is_err());
+    }
+
+    fn meta(raw: &str) -> Value {
+        parse_yaml_frontmatter(Some(raw))
+            .unwrap_or_else(|e| panic!("{raw:?}: {e}"))
+            .expect("non-empty frontmatter")
+    }
+
+    #[test]
+    fn literal_block_scalars_keep_lines_and_chomp() {
+        let raw = "a: |\n  line 1\n    indented\n\n  # not a comment\nb: |-\n  strip\n\n\nc: |+\n  keep\n\n\nd: x\n";
+        assert_eq!(
+            meta(raw),
+            json!({
+                "a": "line 1\n  indented\n\n# not a comment\n",
+                "b": "strip",
+                "c": "keep\n\n\n",
+                "d": "x"
+            })
+        );
+        // Explicit indentation digit, header comment, and leading empty lines.
+        assert_eq!(
+            meta("a: |2 # note\n\n    two more\n  base\nb: 1\n"),
+            json!({ "a": "\n  two more\nbase\n", "b": 1 })
+        );
+        // Empty content, and a scalar ending the frontmatter.
+        assert_eq!(meta("a: |\nb: >-\n"), json!({ "a": "", "b": "" }));
+    }
+
+    #[test]
+    fn folded_block_scalars_join_lines() {
+        let raw = "f: >\n  one\n  two\n\n  three\n\n\n  four\n    code\n  five\nnext: 1\n";
+        assert_eq!(
+            meta(raw),
+            json!({ "f": "one two\nthree\n\nfour\n  code\nfive\n", "next": 1 })
+        );
+        assert_eq!(meta("f: >-\n  a\n  b\n"), json!({ "f": "a b" }));
+    }
+
+    #[test]
+    fn block_scalars_in_lists_and_nested_maps() {
+        let raw = "items:\n  - |\n    first\n    second\n  - plain\nnested:\n  desc: >\n    wrapped\n    text\n  k: v\ntags:\n- |\n  same-indent list item\n";
+        assert_eq!(
+            meta(raw),
+            json!({
+                "items": ["first\nsecond\n", "plain"],
+                "nested": { "desc": "wrapped text\n", "k": "v" },
+                "tags": ["same-indent list item\n"]
+            })
+        );
+        // Not a block scalar header: a plain string.
+        assert_eq!(meta("a: |x\n"), json!({ "a": "|x" }));
+        // Content must be indented past the key.
+        assert!(parse_yaml_frontmatter(Some("a: |\nb\n")).is_err());
     }
 }

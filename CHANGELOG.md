@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `CompileError` now includes `CompileError::Plugin(PluginError)` alongside `CompileError::InvalidFrontmatter(String)`.
 - Hardened `yaml.rs` frontmatter parser against single-character quote panics, deep nesting (`MAX_YAML_DEPTH = 48`), silent nested-block drops, escape sequences, and `null` scalars; frontmatter is validated before body parsing.
+- `yaml.rs` also reads a block list written at its key's own indent (`tags:` then `- a`), the empty flow map `{}`, and block scalars: `|` literal and `>` folded, with `-`/`+` chomping and an optional indentation digit.
+- Canonical frontmatter writing (`to_canonical_markdown`) now quotes keys that start with a YAML indicator character (e.g. `- a`, `[k]`) and writes empty maps as `{}` and maps or lists inside lists as nested blocks, so every frontmatter value the parser reads round-trips unchanged.
 - Deduplicated source-language extension tables in `code.rs` and clamped `csv.rs` `col_range` bounds.
 - Declared MSRV `rust-version = "1.88"` (`edition = "2024"`).
 

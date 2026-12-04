@@ -12,7 +12,7 @@
 //    See the License for the specific language governing permissions and
 //    limitations under the License.
 
-//! Canonical MarkPlus emitter (TASK-CORE-05, PARSING_SPEC.md §6).
+//! Canonical MarkPlus emitter (TASK-CORE-05, docs/parsing-spec.md §6).
 //!
 //! [`to_canonical_markdown`] writes an AST back as MarkPlus text in one fixed
 //! style: ATX headings (setext only for multi-line headings), `-` bullets,
@@ -165,7 +165,7 @@ fn body(nodes: &[Value], tight: bool, depth: usize) -> Vec<String> {
                 _ => (block(node, depth), Seg::Other, false, false),
             }
         };
-        // Display math splits a paragraph (PARSING_SPEC §4.9); text that
+        // Display math splits a paragraph (parsing-spec §4.9); text that
         // touches it with whitespace, or any text in a tight container,
         // was part of the same paragraph, so it is written back joined.
         let glue = match (prev, seg) {
@@ -1108,20 +1108,51 @@ fn yaml_map(m: &Map<String, Value>, indent: usize, out: &mut String) {
             }
             Value::Array(items) if !items.is_empty() => {
                 out.push_str(&format!("{pad}{key}:\n"));
-                for item in items {
-                    out.push_str(&format!("{pad}  - {}\n", yaml_scalar(item)));
-                }
+                yaml_items(items, indent + 2, out);
             }
             Value::Array(_) => out.push_str(&format!("{pad}{key}: []\n")),
-            Value::Object(_) | Value::Null => out.push_str(&format!("{pad}{key}:\n")),
+            Value::Object(_) => out.push_str(&format!("{pad}{key}: {{}}\n")),
+            Value::Null => out.push_str(&format!("{pad}{key}:\n")),
             scalar => out.push_str(&format!("{pad}{key}: {}\n", yaml_scalar(scalar))),
         }
     }
 }
 
+/// Block list items at `indent`; a non-empty map or list item goes on the
+/// lines after a bare `-`, indented further.
+fn yaml_items(items: &[Value], indent: usize, out: &mut String) {
+    if indent / 2 > MAX_DEPTH {
+        return;
+    }
+    let pad = " ".repeat(indent);
+    for item in items {
+        match item {
+            Value::Object(o) if !o.is_empty() => {
+                out.push_str(&format!("{pad}-\n"));
+                yaml_map(o, indent + 2, out);
+            }
+            Value::Array(a) if !a.is_empty() => {
+                out.push_str(&format!("{pad}-\n"));
+                yaml_items(a, indent + 2, out);
+            }
+            Value::Array(_) => out.push_str(&format!("{pad}- []\n")),
+            Value::Object(_) => out.push_str(&format!("{pad}- {{}}\n")),
+            scalar => out.push_str(&format!("{pad}- {}\n", yaml_scalar(scalar))),
+        }
+    }
+}
+
+/// Characters that give a plain YAML scalar or key a special meaning when
+/// they start it.
+const YAML_INDICATORS: [char; 18] = [
+    '[', ']', '"', '\'', '-', '#', '{', '}', '&', '*', '!', '|', '>', '%', '@', '`', '?', ':',
+];
+
 fn yaml_key(k: &str) -> String {
-    let plain =
-        !k.is_empty() && k.trim() == k && !k.contains(['\n', '\r', '\t', ':', '"', '\'', '#']);
+    let plain = !k.is_empty()
+        && k.trim() == k
+        && !k.contains(['\n', '\r', '\t', ':', '"', '\'', '#'])
+        && !k.starts_with(YAML_INDICATORS);
     if plain {
         k.to_string()
     } else {
@@ -1157,10 +1188,7 @@ fn yaml_scalar(v: &Value) -> String {
                 && !s.ends_with(':')
                 && !matches!(s.as_str(), "true" | "false" | "null" | "~")
                 && s.parse::<f64>().is_err()
-                && !s.starts_with([
-                    '[', ']', '"', '\'', '-', '#', '{', '}', '&', '*', '!', '|', '>', '%', '@',
-                    '`', '?', ':',
-                ]);
+                && !s.starts_with(YAML_INDICATORS);
             if plain {
                 s.clone()
             } else {
@@ -1262,5 +1290,22 @@ mod tests {
         let md = to_canonical_markdown(&asset);
         let parsed = crate::parse_document(&md).expect("canonical YAML must reparse");
         assert_eq!(parsed.meta, Some(meta));
+    }
+
+    #[test]
+    fn frontmatter_keys_and_nested_values_round_trip() {
+        let metas = [
+            serde_json::json!({ "- a": 1, "[k]": 2, "&x": 3, "?": 4, "-": 5 }),
+            serde_json::json!({ "empty": {}, "list": [], "nil": null }),
+            serde_json::json!({ "authors": [{ "name": "A", "tags": ["x"] }, { "name": "B" }] }),
+            serde_json::json!({ "grid": [[1, 2], [], [[3]], {}, null, "s"] }),
+            serde_json::json!({ "deep": { "a": [{ "b": { "c": [1] } }] } }),
+        ];
+        for meta in metas {
+            let md = to_canonical_markdown(&SiteAsset::new(Some(meta.clone()), vec![]));
+            let parsed =
+                crate::parse_document(&md).unwrap_or_else(|e| panic!("{md:?} must reparse: {e}"));
+            assert_eq!(parsed.meta, Some(meta), "{md:?}");
+        }
     }
 }

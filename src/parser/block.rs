@@ -1637,7 +1637,7 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Opens a directive if `rest` is a `:::name` opener (PARSING_SPEC 4.4).
+    /// Opens a directive if `rest` is a `:::name` opener (parsing-spec 4.4).
     fn try_directive_open(&mut self, rest: &str) -> bool {
         let colons = rest.bytes().take_while(|&c| c == b':').count();
         if colons < 3 {

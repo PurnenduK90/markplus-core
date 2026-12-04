@@ -149,7 +149,9 @@ impl Builder<'_, '_> {
         if self.mode == ParseMode::Canonical {
             self.canonical.push(Diagnostic::warning(
                 code,
-                format!("{what} is Compat syntax; see PARSING_SPEC.md §6 for the canonical form"),
+                format!(
+                    "{what} is Compat syntax; see docs/parsing-spec.md §6 for the canonical form"
+                ),
                 Some([start, end]),
             ));
         }
@@ -468,13 +470,13 @@ fn canonical_inline_diagnostics(ast: &[Value], out: &mut Vec<Diagnostic>) {
         if v["t"] == "raw_html" {
             out.push(Diagnostic::warning(
                 "canonical.raw_html",
-                "Raw HTML is Compat syntax; see PARSING_SPEC.md §6 for the canonical form",
+                "Raw HTML is Compat syntax; see docs/parsing-spec.md §6 for the canonical form",
                 range,
             ));
         } else if (v["t"] == "link" || v["t"] == "image") && v["attrs"]["wikilink"] == true {
             out.push(Diagnostic::warning(
                 "canonical.wikilink",
-                "`[[wikilink]]` is Compat syntax; see PARSING_SPEC.md §6 for the canonical form",
+                "`[[wikilink]]` is Compat syntax; see docs/parsing-spec.md §6 for the canonical form",
                 range,
             ));
         }
