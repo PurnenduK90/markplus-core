@@ -16,9 +16,9 @@
 //!
 //! [`SiteAsset`] is the top-level output of [`crate::parse_document`].
 //! It contains:
-//! - `schema` — major/minor version so renderers can detect breaking changes.
-//! - `meta` — parsed YAML frontmatter as a JSON value tree (native only).
-//! - `ast` — array of MarkPlus block nodes (see [`crate::ast`]).
+//! - `schema` — major/minor version (`{ "major": 2, "minor": 0 }`) so renderers can detect breaking changes.
+//! - `meta` — parsed YAML frontmatter as a JSON value tree (works on both native and WASM).
+//! - `ast` — array of MarkPlus `v2.0` block nodes (see `docs/ast-reference.md`).
 //! - `plugin_data` — optional document-level post-parse plugin enrichment map.
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,7 @@ pub struct SiteAsset {
     /// Schema version — allows renderers to detect incompatible AST shapes.
     pub schema: SchemaVersion,
     /// Frontmatter metadata deserialized from YAML into a JSON value tree.
-    /// `null` when the document has no frontmatter block.
+    /// Omitted when the document has no frontmatter block.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
     /// MarkPlus AST — array of block nodes.
@@ -61,9 +61,10 @@ impl SiteAsset {
     pub const SCHEMA_MAJOR: u32 = 2;
     pub const SCHEMA_MINOR: u32 = 0;
 
-    /// Explicit `v2.0` schema version constants.
-    pub const SCHEMA_V2_MAJOR: u32 = 2;
-    pub const SCHEMA_V2_MINOR: u32 = 0;
+    /// Alias for [`Self::SCHEMA_MAJOR`] kept for `v2.0` transition compatibility.
+    pub const SCHEMA_V2_MAJOR: u32 = Self::SCHEMA_MAJOR;
+    /// Alias for [`Self::SCHEMA_MINOR`] kept for `v2.0` transition compatibility.
+    pub const SCHEMA_V2_MINOR: u32 = Self::SCHEMA_MINOR;
 
     /// Build a site asset from optional frontmatter metadata and AST blocks.
     pub fn new(meta: Option<Value>, ast: Vec<Value>) -> Self {
@@ -78,7 +79,9 @@ impl SiteAsset {
         }
     }
 
-    /// Build a v2.0 site asset with optional frontmatter metadata, AST blocks, and plugin data.
+    /// Build a `v2.0` site asset with optional frontmatter metadata, AST blocks, and plugin data.
+    ///
+    /// Prefer [`SiteAsset::new`] chained with [`SiteAsset::with_plugin_data`] in new code.
     pub fn new_v2(
         meta: Option<Value>,
         ast: Vec<Value>,
@@ -86,8 +89,8 @@ impl SiteAsset {
     ) -> Self {
         Self {
             schema: SchemaVersion {
-                major: Self::SCHEMA_V2_MAJOR,
-                minor: Self::SCHEMA_V2_MINOR,
+                major: Self::SCHEMA_MAJOR,
+                minor: Self::SCHEMA_MINOR,
             },
             meta,
             ast,
@@ -113,31 +116,43 @@ impl SiteAsset {
 }
 
 // ---------------------------------------------------------------------------
-// JSON validation helpers (native only, lightweight)
+// JSON validation helpers (lightweight, pure serde_json)
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
 fn validate_asset_with_expected_major(
     v: &serde_json::Value,
     expected_major: u32,
 ) -> Result<(), Vec<String>> {
     let mut errs: Vec<String> = Vec::new();
 
-    if !v.is_object() {
+    let Some(obj) = v.as_object() else {
         return Err(vec!["top-level JSON is not an object".into()]);
-    }
-    let obj = v.as_object().unwrap();
+    };
 
     // schema
     match obj.get("schema") {
         Some(Value::Object(sv)) => {
-            let major = sv.get("major").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let _minor = sv.get("minor").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if major != expected_major {
-                errs.push(format!(
-                    "unexpected schema major version: {} (expected {})",
-                    major, expected_major
-                ));
+            let major = sv
+                .get("major")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let minor = sv
+                .get("minor")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            match (major, minor) {
+                (Some(maj), Some(_min)) => {
+                    if maj != expected_major {
+                        errs.push(format!(
+                            "unexpected schema major version: {} (expected {})",
+                            maj, expected_major
+                        ));
+                    }
+                }
+                _ => errs.push(
+                    "missing or invalid 'schema' field (must be an object with u32 major/minor)"
+                        .into(),
+                ),
             }
         }
         _ => errs
@@ -167,27 +182,24 @@ fn validate_asset_with_expected_major(
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
-/// Validate a parsed JSON `Value` representing a SiteAsset wire format (`v2.0`).
-#[cfg(not(target_arch = "wasm32"))]
+/// Validate a parsed JSON `Value` representing a [`SiteAsset`] wire format (`v2.0`).
 pub fn validate_asset_json_value(v: &serde_json::Value) -> Result<(), Vec<String>> {
     validate_asset_with_expected_major(v, SiteAsset::SCHEMA_MAJOR)
 }
 
-/// Validate a parsed JSON `Value` representing a `v2.0` SiteAsset wire format.
-#[cfg(not(target_arch = "wasm32"))]
+/// Alias for [`validate_asset_json_value`] kept for `v2.0` transition compatibility.
 pub fn validate_asset_v2_json_value(v: &serde_json::Value) -> Result<(), Vec<String>> {
-    validate_asset_with_expected_major(v, SiteAsset::SCHEMA_V2_MAJOR)
+    validate_asset_json_value(v)
 }
 
-/// Lightweight validation of the SiteAsset JSON string (`v2.0`).
+/// Lightweight validation of the [`SiteAsset`] JSON string (`v2.0`).
 ///
-/// This validates the top-level wire format expected by markplus_core:
+/// This validates the top-level wire format expected by `markplus_core`:
 /// - top-level object
-/// - `schema` field with `major` equal to `SiteAsset::SCHEMA_MAJOR`
+/// - `schema` field with `u32` `major` equal to [`SiteAsset::SCHEMA_MAJOR`] and `u32` `minor`
 /// - optional `meta` (object or null)
 /// - required `ast` array
 /// - optional `plugin_data` (object or null)
-#[cfg(not(target_arch = "wasm32"))]
 pub fn validate_asset_json_str(s: &str) -> Result<(), Vec<String>> {
     let v: serde_json::Value = match serde_json::from_str(s) {
         Ok(v) => v,
@@ -196,14 +208,13 @@ pub fn validate_asset_json_str(s: &str) -> Result<(), Vec<String>> {
     validate_asset_json_value(&v)
 }
 
-/// Lightweight validation of a `v2.0` SiteAsset JSON string.
-#[cfg(not(target_arch = "wasm32"))]
+/// Alias for [`validate_asset_json_str`] kept for `v2.0` transition compatibility.
 pub fn validate_asset_v2_json_str(s: &str) -> Result<(), Vec<String>> {
     validate_asset_json_str(s)
 }
 
 /// Read a JSON file from `path`, validate it with the lightweight checker,
-/// and deserialize into a [`SiteAsset`]. Returns Err(String) on any failure.
+/// and deserialize into a [`SiteAsset`]. Returns `Err(String)` on any failure.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_and_validate_asset(path: &std::path::Path) -> Result<SiteAsset, String> {
     let v = read_asset_json(path)?;
@@ -211,7 +222,7 @@ pub fn read_and_validate_asset(path: &std::path::Path) -> Result<SiteAsset, Stri
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
-/// Read a `v2.0` JSON file from `path`, validate it, and deserialize into [`SiteAsset`].
+/// Alias for [`read_and_validate_asset`] kept for `v2.0` transition compatibility.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_and_validate_asset_v2(path: &std::path::Path) -> Result<SiteAsset, String> {
     read_and_validate_asset(path)
@@ -226,7 +237,7 @@ pub fn read_asset_json(path: &std::path::Path) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
-// JSON data → AST helpers (native only)
+// JSON data → AST helpers
 //
 // Convert arbitrary JSON data files into displayable AST nodes.
 // Distinct from the SiteAsset wire format above.
@@ -235,17 +246,16 @@ pub fn read_asset_json(path: &std::path::Path) -> Result<Value, String> {
 /// Parse a JSON data string and return AST block nodes.
 ///
 /// Behavior:
-/// - Array of objects → `table` node (object keys as headers)
-/// - Single object    → `definition_list` node (key-value pairs)
-/// - Anything else    → `fenced` node with `name="json"` (pretty-printed)
-#[cfg(not(target_arch = "wasm32"))]
+/// - Non-empty array where every element is an object → `table` node (union of object keys as headers)
+/// - Single object                                    → `definition_list` node (key-value pairs)
+/// - Anything else                                    → `fenced` node with `name="json"` (pretty-printed)
 pub fn parse_json_data_to_ast(content: &str) -> Result<Vec<Value>, String> {
     use serde_json::json;
 
     let parsed: Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
 
     match &parsed {
-        Value::Array(arr) if !arr.is_empty() && arr[0].is_object() => {
+        Value::Array(arr) if !arr.is_empty() && arr.iter().all(Value::is_object) => {
             json_array_of_objects_to_table(arr)
         }
         Value::Object(obj) => json_object_to_definition_list(obj),
@@ -268,14 +278,21 @@ pub fn read_json_data_as_ast(path: &std::path::Path) -> Result<Vec<Value>, Strin
     parse_json_data_to_ast(&content)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn json_array_of_objects_to_table(arr: &[Value]) -> Result<Vec<Value>, String> {
     use serde_json::json;
+    use std::collections::BTreeSet;
 
-    let keys: Vec<String> = match &arr[0] {
-        Value::Object(obj) => obj.keys().cloned().collect(),
-        _ => return Ok(vec![]),
-    };
+    let mut seen = BTreeSet::new();
+    let mut keys: Vec<String> = Vec::new();
+    for item in arr {
+        if let Some(obj) = item.as_object() {
+            for k in obj.keys() {
+                if seen.insert(k.clone()) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+    }
 
     let header_cells: Vec<Value> = keys
         .iter()
@@ -311,7 +328,6 @@ fn json_array_of_objects_to_table(arr: &[Value]) -> Result<Vec<Value>, String> {
     })])
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn json_object_to_definition_list(
     obj: &serde_json::Map<String, Value>,
 ) -> Result<Vec<Value>, String> {
@@ -376,6 +392,12 @@ mod tests {
             err.iter()
                 .any(|e| e.contains("unexpected schema major version"))
         );
+
+        let missing_minor = r#"{"schema":{"major":2},"ast":[]}"#;
+        assert!(validate_asset_json_str(missing_minor).is_err());
+
+        let overflow_major = r#"{"schema":{"major":4294967298,"minor":0},"ast":[]}"#;
+        assert!(validate_asset_json_str(overflow_major).is_err());
 
         let syntactically_bad = "{ not json ";
         let err2 = validate_asset_json_str(syntactically_bad).unwrap_err();
@@ -447,10 +469,16 @@ mod tests {
 
     #[test]
     fn parse_and_read_json_data_to_ast_all_shapes() {
-        let arr_json = r#"[{"name":"gain","val":12},{"name":"loss"}]"#;
+        let arr_json = r#"[{"name":"gain","val":12},{"name":"loss","extra":99}]"#;
         let tbl = parse_json_data_to_ast(arr_json).unwrap();
         assert_eq!(tbl[0]["t"], "table");
+        assert_eq!(tbl[0]["headers"].as_array().unwrap().len(), 3);
         assert_eq!(tbl[0]["rows"][1][1]["children"][0]["text"], "");
+        assert_eq!(tbl[0]["rows"][1][2]["children"][0]["text"], "99");
+
+        let mixed_arr = r#"[{"a":1}, 42]"#;
+        let mixed_out = parse_json_data_to_ast(mixed_arr).unwrap();
+        assert_eq!(mixed_out[0]["t"], "fenced");
 
         let obj_json = r#"{"host":"localhost","port":8080}"#;
         let dl = parse_json_data_to_ast(obj_json).unwrap();

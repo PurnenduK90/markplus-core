@@ -21,7 +21,7 @@
 //! output gives the same AST, ranges aside (`tests/canonical.rs` checks this
 //! on every spec example, the samples, and random input).
 //!
-//! Run [`normalize_asset`](crate::normalize_asset) first to turn Compat nodes
+//! Run [`normalize_asset`] first to turn Compat nodes
 //! into canonical ones; without it, the emitter writes them in their Compat
 //! form (`> [!NOTE]`, `[[…]]` as plain links, raw HTML).
 //!
@@ -826,13 +826,15 @@ impl Inl {
                 }
                 self.line_start = false;
             }
-        } else if !chars.is_empty() && !ends_escaped(&self.out[..self.out.len().saturating_sub(1)])
-        {
+        } else if !chars.is_empty() {
             let after = |c: char| self.out.ends_with(c);
             // `[^a]` + `: x` would be a footnote definition; `]` + `(…)` a
             // link; `)` or `>` + `{…}` the link's attributes.
-            if (matches!(chars[0], ':' | '(') && after(']'))
-                || (chars[0] == '{' && (after(')') || after('>')))
+            // Check ASCII suffixes BEFORE slicing `self.out[..len - 1]` so a
+            // preceding multi-byte UTF-8 character never panics on a mid-char index.
+            if ((matches!(chars[0], ':' | '(') && after(']'))
+                || (chars[0] == '{' && (after(')') || after('>'))))
+                && !ends_escaped(&self.out[..self.out.len() - 1])
             {
                 escape_at[0] = true;
             }
@@ -1093,24 +1095,55 @@ fn attr_string(s: &str) -> String {
 // ── Frontmatter ──────────────────────────────────────────────────────────
 
 fn yaml_map(m: &Map<String, Value>, indent: usize, out: &mut String) {
+    if indent / 2 > MAX_DEPTH {
+        return;
+    }
     let pad = " ".repeat(indent);
     for (k, v) in m {
+        let key = yaml_key(k);
         match v {
             Value::Object(o) if !o.is_empty() => {
-                out.push_str(&format!("{pad}{k}:\n"));
+                out.push_str(&format!("{pad}{key}:\n"));
                 yaml_map(o, indent + 2, out);
             }
             Value::Array(items) if !items.is_empty() => {
-                out.push_str(&format!("{pad}{k}:\n"));
+                out.push_str(&format!("{pad}{key}:\n"));
                 for item in items {
                     out.push_str(&format!("{pad}  - {}\n", yaml_scalar(item)));
                 }
             }
-            Value::Array(_) => out.push_str(&format!("{pad}{k}: []\n")),
-            Value::Object(_) | Value::Null => out.push_str(&format!("{pad}{k}:\n")),
-            scalar => out.push_str(&format!("{pad}{k}: {}\n", yaml_scalar(scalar))),
+            Value::Array(_) => out.push_str(&format!("{pad}{key}: []\n")),
+            Value::Object(_) | Value::Null => out.push_str(&format!("{pad}{key}:\n")),
+            scalar => out.push_str(&format!("{pad}{key}: {}\n", yaml_scalar(scalar))),
         }
     }
+}
+
+fn yaml_key(k: &str) -> String {
+    let plain =
+        !k.is_empty() && k.trim() == k && !k.contains(['\n', '\r', '\t', ':', '"', '\'', '#']);
+    if plain {
+        k.to_string()
+    } else {
+        escape_yaml_double_quoted(k)
+    }
+}
+
+fn escape_yaml_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn yaml_scalar(v: &Value) -> String {
@@ -1118,16 +1151,25 @@ fn yaml_scalar(v: &Value) -> String {
         Value::String(s) => {
             let plain = !s.is_empty()
                 && s.trim() == s
-                && !s.contains('\n')
-                && s != "true"
-                && s != "false"
+                && !s.contains(['\n', '\r', '\t', '"', '\\'])
+                && !s.contains(": ")
+                && !s.contains(" #")
+                && !s.ends_with(':')
+                && !matches!(s.as_str(), "true" | "false" | "null" | "~")
                 && s.parse::<f64>().is_err()
-                && !s.starts_with(['[', '"', '\'', '-', '#', '{', '&', '*', '!', '|', '>']);
-            if plain { s.clone() } else { format!("\"{s}\"") }
+                && !s.starts_with([
+                    '[', ']', '"', '\'', '-', '#', '{', '}', '&', '*', '!', '|', '>', '%', '@',
+                    '`', '?', ':',
+                ]);
+            if plain {
+                s.clone()
+            } else {
+                escape_yaml_double_quoted(s)
+            }
         }
         Value::Bool(_) | Value::Number(_) => v.to_string(),
-        Value::Null => String::new(),
-        nested => format!("\"{nested}\""),
+        Value::Null => "null".to_string(),
+        nested => escape_yaml_double_quoted(&nested.to_string()),
     }
 }
 
@@ -1182,10 +1224,43 @@ mod tests {
         assert_eq!(yaml_scalar(&Value::String("note".into())), "note");
         assert_eq!(yaml_scalar(&Value::String("12".into())), "\"12\"");
         assert_eq!(yaml_scalar(&Value::String("true".into())), "\"true\"");
+        assert_eq!(yaml_scalar(&Value::String("null".into())), "\"null\"");
         assert_eq!(yaml_scalar(&Value::String(" x".into())), "\" x\"");
         assert_eq!(yaml_scalar(&Value::String("- x".into())), "\"- x\"");
+        assert_eq!(yaml_scalar(&Value::String("a: b".into())), "\"a: b\"");
+        assert_eq!(
+            yaml_scalar(&Value::String("say \"hi\"\nnext".into())),
+            "\"say \\\"hi\\\"\\nnext\""
+        );
         assert_eq!(yaml_scalar(&serde_json::json!(1.5)), "1.5");
-        assert_eq!(yaml_scalar(&Value::Null), "");
-        assert_eq!(yaml_scalar(&serde_json::json!({"a": 1})), "\"{\"a\":1}\"");
+        assert_eq!(yaml_scalar(&Value::Null), "null");
+        assert_eq!(
+            yaml_scalar(&serde_json::json!({"a": 1})),
+            "\"{\\\"a\\\":1}\""
+        );
+    }
+
+    #[test]
+    fn adjacent_multibyte_text_nodes_and_escaped_frontmatter_round_trip() {
+        let meta = serde_json::json!({
+            "title": "He said \"hello: world\"\nline 2",
+            "literal_null": "null",
+            "path": "C:\\temp\\note.md"
+        });
+        let asset = SiteAsset::new(
+            Some(meta.clone()),
+            vec![serde_json::json!({
+                "t": "paragraph",
+                "children": [
+                    { "t": "text", "text": "café" },
+                    { "t": "text", "text": "(x)" },
+                    { "t": "text", "text": "日本" },
+                    { "t": "text", "text": "{k}" }
+                ]
+            })],
+        );
+        let md = to_canonical_markdown(&asset);
+        let parsed = crate::parse_document(&md).expect("canonical YAML must reparse");
+        assert_eq!(parsed.meta, Some(meta));
     }
 }

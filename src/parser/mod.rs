@@ -12,20 +12,19 @@
 //    See the License for the specific language governing permissions and
 //    limitations under the License.
 
-//! The MarkPlus parser (TASK-CORE-04), behind every `parse_*` function.
+//! Native MarkPlus parser behind every `parse_*` function.
 //!
 //! - `block`: CommonMark blocks plus directives, alerts, footnote
 //!   definitions, tables, definition lists, fence attributes, task markers.
-//! - `inline`: CommonMark/GFM inlines (pulldown-cmark's algorithm, so ranges
-//!   match the AST from before the switch), MarkPlus widgets and `{…}`
+//! - `inline`: CommonMark/GFM inlines, MarkPlus widgets and `{…}`
 //!   attributes on links, images and headings, `$…$` / `$$…$$` math,
 //!   footnote references, `[[wikilinks]]`, GFM extended autolinks.
-//! - `ast`: the AST from both, built without recursion.
-//! - `attrs`, `frontmatter`: attribute/info-string parsers and the BOM /
-//!   frontmatter split.
+//! - `ast`: iterative AST v2.0 builder (no call-stack recursion).
+//! - `attrs`, `frontmatter`: unified `{ #id .class k=v }` / info-string
+//!   parsers and the zero-copy BOM / frontmatter split.
 //!
-//! Behaviour, limits and every intentional difference from CommonMark and
-//! `pulldown-cmark` are specified in `PARSING_SPEC.md`.
+//! Normative grammar, resource limits, and intentional deviations from
+//! CommonMark and `pulldown-cmark` are specified in `PARSING_SPEC.md`.
 
 mod ast;
 pub(crate) mod attrs;
@@ -54,14 +53,14 @@ fn block_skeleton(src: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Which syntax the parser accepts (PARSING_SPEC.md §1.4).
+/// Which syntax diagnostics the parser emits (`PARSING_SPEC.md` §1.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParseMode {
     /// Full CommonMark/GFM plus MarkPlus, including legacy forms
     /// (`[[wikilink]]`, `> [!NOTE]`, indented code, raw HTML).
     #[default]
     Compat,
-    /// The same AST, with a `canonical.*` warning for each legacy form.
+    /// Produces the exact same AST, plus a `canonical.*` warning for each legacy form.
     Canonical,
 }
 
@@ -91,6 +90,7 @@ pub(crate) fn parse_document(
     mode: ParseMode,
 ) -> Result<crate::ParseOutput, crate::CompileError> {
     let (body, frontmatter, had_bom) = frontmatter::frontmatter_prepass(raw);
+    let meta = crate::yaml::parse_yaml_frontmatter(frontmatter)?;
     let mut diagnostics = Vec::new();
     if had_bom {
         diagnostics.push(Diagnostic::warning(
@@ -101,7 +101,6 @@ pub(crate) fn parse_document(
     }
     let (ast, mut body_diagnostics) = parse_body(body, mode);
     diagnostics.append(&mut body_diagnostics);
-    let meta = crate::yaml::parse_yaml_frontmatter(frontmatter.as_deref())?;
     Ok(crate::ParseOutput {
         asset: crate::json::SiteAsset::new(meta, ast),
         diagnostics,

@@ -23,8 +23,9 @@
 //! - **Atomic:** plugins run on a working copy; the caller's asset (and diagnostics) are only
 //!   updated when every plugin succeeds.
 //! - **Structurally valid output:** after each plugin, [`validate_plugin_output`] checks that the
-//!   AST still only contains known node types and that `data` slots appear only where the
-//!   `v2.0` schema allows them. A violation fails the run and names the offending plugin.
+//!   AST still only contains known node types within bounded nesting depth, that top-level `/ast`
+//!   entries are block nodes, and that `data` slots appear only where the `v2.0` schema allows them.
+//!   A violation fails the run and names the offending plugin.
 //! - **Attributed diagnostics:** plugins report non-fatal warnings through
 //!   [`CorePluginContext::warn`]; codes are prefixed with the plugin name (`include.missing_file`).
 
@@ -34,6 +35,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::depth::MAX_NESTING_DEPTH;
 use crate::diagnostics::Diagnostic;
 use crate::json::SiteAsset;
 use crate::parser::ParseMode;
@@ -41,8 +43,28 @@ use crate::parser::ParseMode;
 /// Default maximum nesting depth for plugins that resolve transitive references (e.g., `:::include`).
 pub const DEFAULT_MAX_INCLUDE_DEPTH: usize = 16;
 
+/// Maximum AST nesting depth accepted from a plugin before rejecting output.
+const MAX_PLUGIN_AST_DEPTH: usize = MAX_NESTING_DEPTH + 8;
+
 /// Node types whose `v2.0` schema allows a generic `"data"` enrichment slot.
 pub const DATA_NODE_TYPES: &[&str] = &["fenced", "directive", "widget"];
+
+/// Node types permitted as top-level elements of `SiteAsset.ast` (`BlockNode` in `v2.0` schema).
+const TOP_LEVEL_BLOCK_TYPES: &[&str] = &[
+    "heading",
+    "paragraph",
+    "fenced",
+    "directive",
+    "blockquote",
+    "list",
+    "table",
+    "definition_list",
+    "hr",
+    "html_block",
+    "footnote_def",
+    "math_block",
+    "raw_html",
+];
 
 /// Every node `t` discriminant defined by `schema/markplus-ast.v2.0.schema.json`.
 const KNOWN_NODE_TYPES: &[&str] = &[
@@ -291,15 +313,25 @@ impl<'a> CorePluginContext<'a> {
     }
 }
 
+/// Platform thread-safety bound for [`CorePlugin`]: `Send + Sync` on native targets,
+/// unconstrained on single-threaded `wasm32` so JavaScript-backed plugins can implement it.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait PluginSendSync: Send + Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + Sync> PluginSendSync for T {}
+
+/// Platform thread-safety bound for [`CorePlugin`] (relaxed on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub trait PluginSendSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T> PluginSendSync for T {}
+
 /// Post-parse AST enrichment/transform contract implemented by core plugins.
 ///
 /// Plugins execute sequentially after Stage 1 parsing completes, mutating
 /// `asset.ast` or populating `node["data"]` / `asset.plugin_data` without
 /// modifying MarkPlus lexical/syntax rules.
-///
-/// The `Send + Sync` bound lets registries be shared across native threads; JavaScript-backed
-/// plugins on `wasm32` would need a separate, non-`Send` hook.
-pub trait CorePlugin: Send + Sync {
+pub trait CorePlugin: PluginSendSync {
     /// Unique identifier for this plugin (e.g. `"toc"`, `"mermaid"`, `"include"`).
     fn name(&self) -> &'static str;
 
@@ -424,18 +456,25 @@ impl CorePluginRegistry {
 
 /// Structural check of a [`SiteAsset`] after plugin execution (WASM-safe, dependency-free).
 ///
-/// Verifies that every node reachable through `children`, `items`, `headers`, and `rows` is an
-/// object with a known `v2.0` node type, and that `"data"` appears only on
-/// [`DATA_NODE_TYPES`] and is always an object. This catches the common plugin mistakes; it is
-/// not a full JSON Schema validation (use `schema/markplus-ast.v2.0.schema.json` in tests for that).
+/// Verifies that top-level `asset.ast` nodes are block nodes, that every node reachable through
+/// `children`, `items`, `headers`, and `rows` within bounded depth is an object with a known
+/// `v2.0` node type, and that `"data"` appears only on [`DATA_NODE_TYPES`] and is always an object.
+/// This catches common plugin mistakes; it is not a full JSON Schema validation (use
+/// `schema/markplus-ast.v2.0.schema.json` in tests for full schema validation).
 pub fn validate_plugin_output(asset: &SiteAsset) -> Result<(), String> {
     for (idx, node) in asset.ast.iter().enumerate() {
-        check_node(node, &format!("/ast/{idx}"))?;
+        let path = format!("/ast/{idx}");
+        check_node(node, &path, 1, true)?;
     }
     Ok(())
 }
 
-fn check_node(node: &Value, path: &str) -> Result<(), String> {
+fn check_node(node: &Value, path: &str, depth: usize, root_block: bool) -> Result<(), String> {
+    if depth > MAX_PLUGIN_AST_DEPTH {
+        return Err(format!(
+            "{path}: AST nesting exceeds maximum plugin depth ({MAX_PLUGIN_AST_DEPTH})"
+        ));
+    }
     let obj = node
         .as_object()
         .ok_or_else(|| format!("{path}: node must be an object, found {node}"))?;
@@ -445,6 +484,11 @@ fn check_node(node: &Value, path: &str) -> Result<(), String> {
         .ok_or_else(|| format!("{path}: node is missing a string `t` field"))?;
     if !KNOWN_NODE_TYPES.contains(&t) {
         return Err(format!("{path}: unknown node type `{t}`"));
+    }
+    if root_block && !TOP_LEVEL_BLOCK_TYPES.contains(&t) {
+        return Err(format!(
+            "{path}: `{t}` is not a valid top-level block node in `ast`"
+        ));
     }
     if let Some(data) = obj.get("data") {
         if !DATA_NODE_TYPES.contains(&t) {
@@ -458,13 +502,18 @@ fn check_node(node: &Value, path: &str) -> Result<(), String> {
     }
     for field in CHILD_FIELDS {
         if let Some(child) = obj.get(*field) {
-            check_children(child, &format!("{path}/{field}"))?;
+            check_children(child, &format!("{path}/{field}"), depth + 1)?;
         }
     }
     Ok(())
 }
 
-fn check_children(val: &Value, path: &str) -> Result<(), String> {
+fn check_children(val: &Value, path: &str, depth: usize) -> Result<(), String> {
+    if depth > MAX_PLUGIN_AST_DEPTH + 1 {
+        return Err(format!(
+            "{path}: AST nesting exceeds maximum plugin depth ({MAX_PLUGIN_AST_DEPTH})"
+        ));
+    }
     let items = val
         .as_array()
         .ok_or_else(|| format!("{path}: must be an array"))?;
@@ -472,9 +521,9 @@ fn check_children(val: &Value, path: &str) -> Result<(), String> {
         let item_path = format!("{path}/{idx}");
         if item.is_array() {
             // `table.rows` is an array of rows, each an array of `_cell` nodes
-            check_children(item, &item_path)?;
+            check_children(item, &item_path, depth + 1)?;
         } else {
-            check_node(item, &item_path)?;
+            check_node(item, &item_path, depth, false)?;
         }
     }
     Ok(())
@@ -499,4 +548,91 @@ pub fn ensure_node_data(node: &mut Value) -> Option<&mut Map<String, Value>> {
     obj.entry("data")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn known_node_types_match_v2_json_schema() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../schema/markplus-ast.v2.0.schema.json"))
+                .expect("valid v2.0 JSON schema");
+        let defs = schema["$defs"].as_object().expect("$defs object");
+
+        let mut schema_types = BTreeSet::new();
+        let mut schema_block_types = BTreeSet::new();
+
+        for (_name, def) in defs {
+            if let Some(t_const) = def
+                .get("properties")
+                .and_then(|p| p.get("t"))
+                .and_then(|t| t.get("const"))
+                .and_then(Value::as_str)
+            {
+                schema_types.insert(t_const.to_string());
+            }
+        }
+
+        for entry in defs["BlockNode"]["oneOf"]
+            .as_array()
+            .expect("BlockNode oneOf")
+        {
+            let r = entry["$ref"].as_str().expect("$ref");
+            let def_name = r.strip_prefix("#/$defs/").expect("local $ref");
+            let t_const = defs[def_name]["properties"]["t"]["const"]
+                .as_str()
+                .expect("block t const");
+            schema_block_types.insert(t_const.to_string());
+        }
+
+        let code_types: BTreeSet<String> =
+            KNOWN_NODE_TYPES.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            code_types, schema_types,
+            "KNOWN_NODE_TYPES drifted from schema/markplus-ast.v2.0.schema.json"
+        );
+
+        let code_block_types: BTreeSet<String> = TOP_LEVEL_BLOCK_TYPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            code_block_types, schema_block_types,
+            "TOP_LEVEL_BLOCK_TYPES drifted from BlockNode in schema/markplus-ast.v2.0.schema.json"
+        );
+    }
+
+    #[test]
+    fn validate_plugin_output_rejects_inline_at_root_and_excess_depth() {
+        let bad_root = SiteAsset::new(None, vec![json!({"t": "text", "text": "inline"})]);
+        assert!(validate_plugin_output(&bad_root).is_err());
+
+        let bad_pseudo = SiteAsset::new(None, vec![json!({"t": "_cell", "children": []})]);
+        assert!(validate_plugin_output(&bad_pseudo).is_err());
+
+        // Build a nested blockquote deeper than MAX_PLUGIN_AST_DEPTH iteratively
+        let mut node = json!({"t": "paragraph", "children": []});
+        for _ in 0..(MAX_PLUGIN_AST_DEPTH + 4) {
+            let prev = std::mem::replace(&mut node, Value::Null);
+            let mut m = Map::new();
+            m.insert("t".into(), json!("blockquote"));
+            m.insert("children".into(), Value::Array(vec![prev]));
+            node = Value::Object(m);
+        }
+        let deep_asset = SiteAsset::new(None, vec![node]);
+        assert!(validate_plugin_output(&deep_asset).is_err());
+        // Drop deep_asset iteratively to avoid Value drop recursion in test
+        let mut stack = deep_asset.ast;
+        while let Some(mut v) = stack.pop() {
+            if let Some(obj) = v.as_object_mut()
+                && let Some(Value::Array(kids)) = obj.remove("children")
+            {
+                stack.extend(kids);
+            }
+        }
+    }
 }

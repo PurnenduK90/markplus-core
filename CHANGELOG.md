@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-04
+
+### Added
+- **AST Schema `v2.0` (`schema/markplus-ast.v2.0.schema.json`)**:
+  - Unified typed attributes (`id`, `classes`, `attrs` with lossless numbers, booleans, strings, and string arrays) across `heading`, `fenced`, `directive`, `widget`, `link`, and `image`.
+  - Rich inline `children` on `widget` nodes (`:[**rich**]{tooltip ...}`).
+  - Recursive `children: BlockNode[]` on container `directive`s (`:::name` / `::::name`) and optional `"kind"` on GFM alert `blockquote`s.
+  - Exact 0-indexed UTF-8 `"range": [start, end]` spans across block and inline nodes.
+  - Optional `"plugin_data"` on `SiteAsset` and `"data"` enrichment slots on `fenced`, `directive`, and `widget` nodes.
+- **Native $O(N)$ MarkPlus Parser (`src/parser/`)**:
+  - Replaced `pulldown-cmark` at runtime with a dedicated linear-time block (`BlockTree` arena) and 5-pass inline arena parser with explicit heap stacks (WASM stack-overflow safe) and `MAX_NESTING_DEPTH = 48` capping (`src/depth.rs`).
+  - Added `ParseMode::{Compat, Canonical}`, `parse_document_with_diagnostics`, `parse_document_with_mode`, `parse_body_with_diagnostics`, and `parse_body_with_mode` with structured `Diagnostic` reporting.
+- **AST Normalization & Canonical Emitter (`normalize.rs`, `canonical.rs`)**:
+  - Added `normalize_asset`, `to_canonical_markdown`, and `convert_document` to convert legacy constructs (GFM alerts, wikilinks, indented code, safe HTML) into round-trip-verified canonical MarkPlus Markdown.
+- **Stage 2 `CorePlugin` Pipeline (`plugin.rs`)**:
+  - Added `CorePlugin`, `CorePluginRegistry`, `CompileOptions`, `DiagnosticSink`, `ensure_plugin_data`, `ensure_node_data`, and `validate_plugin_output` with atomic rollback on error and single-threaded WASM compatibility.
+- **Expanded WebAssembly API**:
+  - Added `get_canonical_markdown`, `get_canonical_with_diagnostics_json`, and `get_document_with_diagnostics_json`, and enabled `validate_asset_json_str`, `validate_asset_json_value`, and `parse_json_data_to_ast` on `wasm32`.
+- **Documentation & Conformance Suites**:
+  - Added `docs/developer-guide.md`, rewrote `docs/usage.md` and `docs/ast-reference.md` for `v2.0`, and added 862-example spec conformance, canonical round-trip, differential fuzz, property range, and 60-pattern pathological scaling suites.
+
+### Changed
+- `CompileError` now includes `CompileError::Plugin(PluginError)` alongside `CompileError::InvalidFrontmatter(String)`.
+- Hardened `yaml.rs` frontmatter parser against single-character quote panics, deep nesting (`MAX_YAML_DEPTH = 48`), silent nested-block drops, escape sequences, and `null` scalars; frontmatter is validated before body parsing.
+- Deduplicated source-language extension tables in `code.rs` and clamped `csv.rs` `col_range` bounds.
+- Declared MSRV `rust-version = "1.88"` (`edition = "2024"`).
+
+### Removed
+- Removed runtime `pulldown-cmark` dependency (kept solely in `[dev-dependencies]` as a differential-fuzz oracle) and deleted legacy prepass/event-filter modules (`event_filter.rs`, `ast.rs`, `config.rs`).
+
 ## [1.2.0] - 2026-07-16
 
 ### Added
@@ -56,8 +86,3 @@ This release marks the transition of the project into a production-ready, highly
 - **Full ARM64 Cross-Compilation**: `markplus-core` now officially provides highly-optimized, native binaries for Apple Silicon (M1/M2/M3), Windows on ARM (Snapdragon), and Linux ARM (AWS Graviton)!
 - **Automated CI/CD**: Fully automated release pipeline via GitHub Actions. OIDC-secured automated publishing straight to Crates.io on tag pushes.
 - **Codecov Integration**: Integrated Codecov coverage reporting into the CI pipeline to maintain rigorous validation standards moving forward.
-
-### Downloads
-Pre-compiled binaries are attached below for all major platforms and architectures:
-
-To use the Native binaries, simply download the file matching your OS and architecture, rename it to `mpc`, ensure it is executable, and run `mpc --help`.

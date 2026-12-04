@@ -63,25 +63,29 @@ use serde_json::Value;
 
 pub use canonical::to_canonical_markdown;
 pub use diagnostics::{Diagnostic, DiagnosticSeverity, ParseOutput};
+pub use json::{parse_json_data_to_ast, validate_asset_json_str, validate_asset_json_value};
 pub use normalize::{NormalizeReport, normalize_asset};
 pub use parser::ParseMode;
 pub use plugin::{
     CompileOptions, CorePlugin, CorePluginContext, CorePluginRegistry, DiagnosticSink, PluginError,
-    validate_plugin_output,
+    ensure_node_data, ensure_plugin_data, validate_plugin_output,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use json::{read_and_validate_asset, read_asset_json, validate_asset_json_str};
+pub use json::{read_and_validate_asset, read_asset_json, read_json_data_as_ast};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use csv::{CsvReadOptions, read_csv_as_table_ast};
+pub use csv::{CsvReadOptions, parse_csv_to_table_ast_str, read_csv_as_table_ast};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use code::{is_known_code_extension, parse_code_to_fenced_ast, read_code_as_fenced_ast};
+pub use code::{
+    extension_to_language, is_known_code_extension, parse_code_to_fenced_ast,
+    read_code_as_fenced_ast,
+};
 #[cfg(not(target_arch = "wasm32"))]
-pub use json::{parse_json_data_to_ast, read_json_data_as_ast};
-#[cfg(not(target_arch = "wasm32"))]
-pub use mermaid::{parse_mermaid_to_fenced_ast, read_mermaid_as_fenced_ast};
+pub use mermaid::{
+    parse_mermaid_to_fenced_ast, read_mermaid_as_fenced_ast, read_mermaid_as_fenced_ast_with_attrs,
+};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -120,16 +124,16 @@ impl std::error::Error for CompileError {}
 // Native API
 // ---------------------------------------------------------------------------
 
-/// Parse a raw `.md` source (may contain YAML frontmatter) into a
-/// [`SiteAsset`] containing parsed metadata and the full MarkPlus AST.
+/// Parse a raw `.md` source (may contain YAML frontmatter) into a [`ParseOutput`]
+/// containing the [`SiteAsset`] and non-fatal [`Diagnostic`] items.
 ///
-/// Intended for:
-/// - native deploy pass  → write `note.json`
-/// - Tauri editor preview → render from AST
+/// ```
+/// use markplus_core::parse_document_with_diagnostics;
 ///
-/// ```ignore
-/// let asset = parse_document(raw_md)?;
-/// std::fs::write("dist/note.json", asset.to_json().unwrap())?;
+/// let out = parse_document_with_diagnostics("---\ntitle: Demo\n---\n# Hello\n")?;
+/// assert_eq!(out.asset.meta.unwrap()["title"], "Demo");
+/// assert!(out.diagnostics.is_empty());
+/// # Ok::<(), markplus_core::CompileError>(())
 /// ```
 pub fn parse_document_with_diagnostics(raw_md: &str) -> Result<ParseOutput, CompileError> {
     parse_document_with_mode(raw_md, ParseMode::Compat)
@@ -153,11 +157,15 @@ pub fn parse_document_with_mode(
 ///
 /// Intended for:
 /// - native deploy pass  → write `note.json`
-/// - Tauri editor preview → render from AST
+/// - Tauri / web editor preview → render from AST
 ///
-/// ```ignore
-/// let asset = parse_document(raw_md)?;
-/// std::fs::write("dist/note.json", asset.to_json().unwrap())?;
+/// ```
+/// use markplus_core::parse_document;
+///
+/// let asset = parse_document("# Hello\n\nParagraph.\n")?;
+/// let json_str = asset.to_json().unwrap();
+/// assert!(json_str.contains(r#""major":2"#));
+/// # Ok::<(), markplus_core::CompileError>(())
 /// ```
 pub fn parse_document(raw_md: &str) -> Result<SiteAsset, CompileError> {
     parse_document_with_diagnostics(raw_md).map(|out| out.asset)
@@ -214,8 +222,8 @@ pub fn parse_body_with_mode(body: &str, mode: ParseMode) -> (Vec<Value>, Vec<Dia
 
 /// Parse a pre-stripped Markdown body (no frontmatter) into an AST array.
 ///
-/// Use this when the caller already has the body string (e.g. from
-/// `SiteAsset.body` or any plain Markdown source without frontmatter).
+/// Use this when the caller already has a body string without frontmatter
+/// (for example after calling [`strip_frontmatter`]).
 pub fn parse_body(body: &str) -> Vec<Value> {
     parse_body_with_diagnostics(body).0
 }
@@ -258,6 +266,7 @@ pub fn get_frontmatter(raw_md: String) -> String {
     parser::frontmatter::frontmatter_prepass(&raw_md)
         .1
         .unwrap_or_default()
+        .to_owned()
 }
 
 /// Returns the document converted to canonical MarkPlus text ([`convert_document`]).
@@ -269,6 +278,18 @@ pub fn get_canonical_markdown(raw_md: String) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Returns `{ "markdown": "...", "diagnostics": [...] }` JSON from [`convert_document`].
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn get_canonical_with_diagnostics_json(raw_md: String) -> Result<String, String> {
+    let (markdown, diagnostics) = convert_document(&raw_md).map_err(|e| e.to_string())?;
+    serde_json::to_string(&serde_json::json!({
+        "markdown": markdown,
+        "diagnostics": diagnostics,
+    }))
+    .map_err(|e| e.to_string())
+}
+
 /// Returns the full SiteAsset JSON: { schema, meta, ast }
 /// meta is a parsed JSON object on both native and wasm.
 #[cfg(target_arch = "wasm32")]
@@ -276,6 +297,23 @@ pub fn get_canonical_markdown(raw_md: String) -> Result<String, String> {
 pub fn get_document_json(raw_md: String) -> Result<String, String> {
     let asset = parse_document(&raw_md).map_err(|e| e.to_string())?;
     asset.to_json().map_err(|e| e.to_string())
+}
+
+/// Returns the full [`ParseOutput`] JSON (`{ "asset": ..., "diagnostics": [...] }`).
+/// When `canonical` is `true`, parses in [`ParseMode::Canonical`]; otherwise [`ParseMode::Compat`].
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn get_document_with_diagnostics_json(
+    raw_md: String,
+    canonical: bool,
+) -> Result<String, String> {
+    let mode = if canonical {
+        ParseMode::Canonical
+    } else {
+        ParseMode::Compat
+    };
+    let out = parse_document_with_mode(&raw_md, mode).map_err(|e| e.to_string())?;
+    serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------

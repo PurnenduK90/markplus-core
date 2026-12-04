@@ -1,104 +1,74 @@
-// Native-only code-file helpers to produce a fenced AST node.
-// Not compiled into wasm builds.
+//    Copyright [2026] [Purnendu Kumar]
+//
+//    Licensed under the Apache License, Version 2.0 (the "License");
+//    you may not use this file except in compliance with the License.
+//    You may obtain a copy of the License at
+//
+//        http://www.apache.org/licenses/LICENSE-2.0
+//
+//    Unless required by applicable law or agreed to in writing, software
+//    distributed under the License is distributed on an "AS IS" BASIS,
+//    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//    See the License for the specific language governing permissions and
+//    limitations under the License.
+
+//! Source-code file helpers that produce `fenced` AST nodes.
+//!
+//! Pure string helpers work on all targets; file-system readers require non-WASM.
 
 use serde_json::{Value, json};
 
+fn known_language(ext: &str) -> Option<&'static str> {
+    match ext {
+        "rs" => Some("rust"),
+        "py" => Some("python"),
+        "js" => Some("javascript"),
+        "ts" => Some("typescript"),
+        "jsx" => Some("jsx"),
+        "tsx" => Some("tsx"),
+        "c" | "h" => Some("c"),
+        "cpp" | "cc" | "cxx" | "hpp" => Some("cpp"),
+        "cs" => Some("csharp"),
+        "java" => Some("java"),
+        "go" => Some("go"),
+        "rb" => Some("ruby"),
+        "php" => Some("php"),
+        "swift" => Some("swift"),
+        "kt" | "kts" => Some("kotlin"),
+        "scala" => Some("scala"),
+        "sh" | "bash" => Some("bash"),
+        "zsh" => Some("zsh"),
+        "sql" => Some("sql"),
+        "r" => Some("r"),
+        "lua" => Some("lua"),
+        "yaml" | "yml" => Some("yaml"),
+        "toml" => Some("toml"),
+        "xml" => Some("xml"),
+        "html" | "htm" => Some("html"),
+        "css" => Some("css"),
+        "scss" => Some("scss"),
+        "sass" => Some("sass"),
+        "dockerfile" => Some("dockerfile"),
+        "makefile" => Some("makefile"),
+        "zig" => Some("zig"),
+        "nim" => Some("nim"),
+        "dart" => Some("dart"),
+        "v" => Some("v"),
+        "tf" | "hcl" => Some("hcl"),
+        "proto" => Some("protobuf"),
+        "graphql" | "gql" => Some("graphql"),
+        _ => None,
+    }
+}
+
 /// Map a file extension to its canonical language name for syntax highlighting.
 pub fn extension_to_language(ext: &str) -> &str {
-    match ext {
-        "rs" => "rust",
-        "py" => "python",
-        "js" => "javascript",
-        "ts" => "typescript",
-        "jsx" => "jsx",
-        "tsx" => "tsx",
-        "c" => "c",
-        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
-        "h" => "c",
-        "cs" => "csharp",
-        "java" => "java",
-        "go" => "go",
-        "rb" => "ruby",
-        "php" => "php",
-        "swift" => "swift",
-        "kt" | "kts" => "kotlin",
-        "scala" => "scala",
-        "sh" | "bash" => "bash",
-        "zsh" => "zsh",
-        "sql" => "sql",
-        "r" => "r",
-        "lua" => "lua",
-        "yaml" | "yml" => "yaml",
-        "toml" => "toml",
-        "xml" => "xml",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "scss" => "scss",
-        "sass" => "sass",
-        "dockerfile" => "dockerfile",
-        "makefile" => "makefile",
-        "zig" => "zig",
-        "nim" => "nim",
-        "dart" => "dart",
-        "v" => "v",
-        "tf" | "hcl" => "hcl",
-        "proto" => "protobuf",
-        "graphql" | "gql" => "graphql",
-        other => other,
-    }
+    known_language(ext).unwrap_or(ext)
 }
 
 /// Return `true` when the extension is recognised as a source-code file.
 pub fn is_known_code_extension(ext: &str) -> bool {
-    matches!(
-        ext,
-        "rs" | "py"
-            | "js"
-            | "ts"
-            | "jsx"
-            | "tsx"
-            | "c"
-            | "cpp"
-            | "cc"
-            | "cxx"
-            | "h"
-            | "hpp"
-            | "cs"
-            | "java"
-            | "go"
-            | "rb"
-            | "php"
-            | "swift"
-            | "kt"
-            | "kts"
-            | "scala"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "sql"
-            | "r"
-            | "lua"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "xml"
-            | "html"
-            | "htm"
-            | "css"
-            | "scss"
-            | "sass"
-            | "dockerfile"
-            | "makefile"
-            | "zig"
-            | "nim"
-            | "dart"
-            | "v"
-            | "tf"
-            | "hcl"
-            | "proto"
-            | "graphql"
-            | "gql"
-    )
+    known_language(ext).is_some()
 }
 
 /// Parse a code string into a `fenced` AST node.

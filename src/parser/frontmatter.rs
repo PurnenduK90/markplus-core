@@ -16,14 +16,16 @@
 //! all AST ranges refer to.
 
 /// Strip optional UTF-8 BOM and leading YAML frontmatter block (`---` ... `---`/`...`).
-/// Returns `(body_slice, Some(raw_yaml_string), had_bom)` or `(bom_stripped_slice, None, had_bom)`.
-pub(crate) fn frontmatter_prepass(raw: &str) -> (&str, Option<String>, bool) {
+///
+/// Zero-copy: returns `(body_slice, Some(raw_yaml_slice), had_bom)` when a closed
+/// frontmatter block is present, or `(bom_stripped_slice, None, had_bom)` otherwise.
+pub(crate) fn frontmatter_prepass(raw: &str) -> (&str, Option<&str>, bool) {
     let (src, had_bom) = match raw.strip_prefix('\u{FEFF}') {
         Some(rest) => (rest, true),
         None => (raw, false),
     };
 
-    let mut offset = if let Some(suffix) = src.strip_prefix("---\n") {
+    let fm_start = if let Some(suffix) = src.strip_prefix("---\n") {
         src.len() - suffix.len()
     } else if let Some(suffix) = src.strip_prefix("---\r\n") {
         src.len() - suffix.len()
@@ -31,8 +33,7 @@ pub(crate) fn frontmatter_prepass(raw: &str) -> (&str, Option<String>, bool) {
         return (src, None, had_bom);
     };
 
-    let mut frontmatter = String::new();
-
+    let mut offset = fm_start;
     while offset < src.len() {
         let remaining = &src[offset..];
         let line_len = remaining.find('\n').map_or(remaining.len(), |idx| idx + 1);
@@ -40,10 +41,13 @@ pub(crate) fn frontmatter_prepass(raw: &str) -> (&str, Option<String>, bool) {
         let trimmed = line.trim_end_matches(['\r', '\n']);
 
         if trimmed == "---" || trimmed == "..." {
-            return (&src[offset + line_len..], Some(frontmatter), had_bom);
+            return (
+                &src[offset + line_len..],
+                Some(&src[fm_start..offset]),
+                had_bom,
+            );
         }
 
-        frontmatter.push_str(line);
         offset += line_len;
     }
 

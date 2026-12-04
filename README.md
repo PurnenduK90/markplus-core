@@ -6,13 +6,9 @@
 [![CI](https://github.com/PurnenduK90/markplus-core/actions/workflows/ci.yml/badge.svg)](https://github.com/PurnenduK90/markplus-core/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/PurnenduK90/markplus-core/graph/badge.svg)](https://codecov.io/gh/PurnenduK90/markplus-core)
 
-A universal, high-performance Markdown → AST compiler written in Rust by **[Cadiora](https://cadiora.com)**.
+A universal, high-performance Markdown → AST (`v2.0`) compiler written in Rust by **[Cadiora](https://cadiora.com)**.
 
-`markplus_core` parses Markdown (with optional YAML frontmatter) into a
-**structured, versioned JSON AST (`v2.0`)**. It does not render HTML or Typst —
-rendering is the responsibility of a downstream crate or plugin that consumes
-the AST. This keeps the parser lean and completely independent of any output
-target.
+`markplus_core` parses Markdown (with optional YAML frontmatter) into a **structured, versioned JSON AST (`v2.0`)**. It does not render HTML, Typst, or PDF — rendering is the responsibility of downstream crates (`markplus_render`) or plugins that consume the AST. This keeps the core lean, deterministic, and independent of output targets.
 
 ---
 
@@ -20,46 +16,52 @@ target.
 
 | Feature | Detail |
 |---|---|
-| **Platform sovereign** | Compiles to native (Tauri, CLI) and WebAssembly (browser/PWA) from one codebase |
-| **Versioned AST** | JSON output carries `{ "major": 2, "minor": 0 }` so renderers can detect incompatible shapes |
-| **Frontmatter** | YAML frontmatter extracted and serialised to JSON (works natively and on Wasm) |
-| **Native parser** | CommonMark 0.31.2 + GFM (tables, task lists, strikethrough, extended autolinks), footnotes, math, alerts, definition lists, superscript/subscript; exact byte ranges, linear time, no `pulldown-cmark` at runtime |
-| **Compat & Canonical modes** | Legacy syntax (`[[wikilinks]]`, `> [!NOTE]`, indented code, raw HTML) always parses; `ParseMode::Canonical` adds a warning for each |
-| **Data File Parsers** | Parse `.csv`, `.json`, and `.yaml` directly into Markdown Table/Definition List AST nodes |
-| **Media File Parsers** | Parse Source Code and Mermaid (`.mmd`) files into Fenced Code Block AST nodes |
+| **Platform sovereign** | Compiles to native (Tauri, CLI, servers) and WebAssembly (`wasm32-unknown-unknown`) from one codebase |
+| **Versioned AST (`v2.0`)** | JSON output carries `{ "major": 2, "minor": 0 }` backed by JSON Schema 2020-12 |
+| **Frontmatter** | Dependency-free, WASM-safe YAML frontmatter parser (`meta` extracted identically on native and Wasm) |
+| **Native $O(N)$ parser** | CommonMark 0.31.2 + GFM (tables, task lists, strikethrough, extended autolinks), footnotes, math, alerts, definition lists, superscript/subscript; exact UTF-8 byte ranges, explicit stack bounds, zero `pulldown-cmark` at runtime |
+| **Compat & Canonical modes** | Legacy syntax (`[[wikilinks]]`, `> [!NOTE]`, indented code, raw HTML) always parses; `ParseMode::Canonical` reports `canonical.*` warnings and `convert_document` normalizes & emits canonical MarkPlus text |
+| **Post-parse `CorePlugin`s** | Pure, atomic Stage 2 AST enrichment (`plugin_data` and `data` slots on `fenced`, `directive`, `widget`) |
+| **Data & Media Helpers** | Parse `.json` and `.csv` into `table`/`definition_list` AST nodes; wrap source code (46 languages) and Mermaid (`.mmd`) into `fenced` AST nodes |
 | **Unified attributes** | Consistent `{ #id .class key=val }` across headings, fenced blocks, directives, widgets, links, and images |
-| **Container directives** | `:::name` / `::::name` blocks always parsed recursively into `children` |
-| **Inline widgets** | `:[**text**]{tooltip text="Local oscillator"}` with rich inline `children` |
-| **Formal JSON Validation** | Built-in strict JSON validation for `SiteAsset` structure |
+| **Container directives & widgets** | Recursive `:::name` / `::::name` container blocks and `:[**rich**]{tooltip text="..."}` inline widgets |
 
 ---
 
 ## Project structure
 
 ```text
-markplus_core/
+markplus-core/
 ├── Cargo.toml
 ├── docs/
-│   ├── usage.md          ← API / CLI usage guide
-│   └── ast-reference.md  ← Markdown → AST node reference
-└── src/
-    ├── lib.rs            ← Public API (native + Wasm exports)
-    ├── parser/           ← Native parser (see PARSING_SPEC.md)
-    │   ├── block.rs      ← Containers, leaf blocks, `:::` directives, tables, definition lists
-    │   ├── inline.rs     ← Inlines, widgets, `{…}` attributes, wikilinks, autolinks
-    │   ├── ast.rs        ← AST builder (no recursion) and Canonical-mode warnings
-    │   ├── attrs.rs      ← `{ #id .class k=v }` and info-string parsing
-    │   └── frontmatter.rs← BOM / YAML frontmatter split
-    ├── normalize.rs      ← Compat → canonical AST (`normalize_asset`)
-    ├── canonical.rs      ← AST → canonical MarkPlus text (`to_canonical_markdown`)
-    ├── depth.rs          ← AST nesting cap (48 levels)
-    ├── diagnostics.rs    ← Non-fatal warnings
-    ├── plugin.rs         ← CorePlugin trait and registry
-    ├── yaml.rs           ← YAML file parser (and frontmatter engine)
-    ├── json.rs           ← SiteAsset wire format & validation / JSON parser
-    ├── csv.rs            ← CSV file parser
-    ├── code.rs           ← Source code file parser
-    └── mermaid.rs        ← Mermaid file parser
+│   ├── usage.md             ← User guide (Rust API, ParseMode, plugins, data helpers, WASM)
+│   ├── ast-reference.md     ← Complete 31-node MarkPlus AST v2.0 reference
+│   └── developer-guide.md   ← Internal pipeline, invariants, plugin authoring & test suites
+├── schema/
+│   └── markplus-ast.v2.0.schema.json ← Formal JSON Schema 2020-12 contract
+├── src/
+│   ├── lib.rs               ← Public API (native + Wasm exports)
+│   ├── parser/              ← Native O(N) block & inline parser (see ../PARSING_SPEC.md)
+│   │   ├── mod.rs           ← Pipeline orchestration & ParseMode
+│   │   ├── frontmatter.rs   ← Zero-copy BOM / YAML frontmatter split
+│   │   ├── block.rs         ← BlockTree arena, `:::` directives, tables, definition lists
+│   │   ├── inline.rs        ← 5-pass inline arena, widgets, `{…}` attributes, wikilinks
+│   │   ├── ast.rs           ← Iterative AST builder & Canonical-mode diagnostics
+│   │   ├── attrs.rs         ← Unified `{ #id .class k=v }` & info-string parser
+│   │   ├── scan.rs          ← Link destination/title, ref-def, HTML block & entity scanners
+│   │   ├── entities.rs      ← Sorted HTML5 named entity table (2,125 entries)
+│   │   └── punct.rs         ← Bit-packed Unicode punctuation table
+│   ├── normalize.rs         ← Compat → canonical AST (`normalize_asset`)
+│   ├── canonical.rs         ← AST → canonical MarkPlus text (`to_canonical_markdown`)
+│   ├── depth.rs             ← Iterative AST nesting cap (`MAX_NESTING_DEPTH = 48`)
+│   ├── diagnostics.rs       ← Non-fatal `Diagnostic` & `ParseOutput`
+│   ├── plugin.rs            ← `CorePlugin` trait, atomic registry & output validator
+│   ├── yaml.rs              ← Pure-Rust YAML frontmatter parser
+│   ├── json.rs              ← `SiteAsset` wire format, validator & JSON data parser
+│   ├── csv.rs               ← CSV → `table` AST parser (native)
+│   ├── code.rs              ← Source code → `fenced` AST helper (native)
+│   └── mermaid.rs           ← Mermaid `.mmd` → `fenced` AST helper (native)
+└── tests/                   ← Conformance (862 spec tests), canonical round-trip, fuzz & scaling suites
 ```
 
 ---
@@ -69,22 +71,21 @@ markplus_core/
 ### Build
 
 ```bash
-cargo build --release        # native lib
-wasm-pack build --target web # WebAssembly package → pkg/
+cargo build --release                  # native library
+wasm-pack build --target web --release # WebAssembly package → pkg/
 ```
-
-### CLI
-
-The command-line interface for `markplus_core` is provided by the `markplus` crate (the `mpc` command). See the [MarkPlus OSS repository](https://github.com/PurnenduK90/markplus) for CLI usage.
 
 ### Rust library
 
 ```rust
-use markplus_core::{parse_document, parse_document_with_diagnostics, parse_body};
+use markplus_core::{
+    ParseMode, convert_document, parse_body, parse_document,
+    parse_document_with_diagnostics, parse_document_with_mode,
+};
 
-// Full document with frontmatter
+// Full document with YAML frontmatter
 let asset = parse_document(raw_md)?;
-let json  = asset.to_json()?;      // write to note.json
+let json = asset.to_json()?;
 
 // With non-fatal parser diagnostics (e.g. unclosed directives/widgets)
 let output = parse_document_with_diagnostics(raw_md)?;
@@ -92,35 +93,37 @@ let output = parse_document_with_diagnostics(raw_md)?;
 // Pre-stripped body only
 let ast = parse_body(body_str);
 
-// Canonical mode: the same AST, plus a `canonical.*` warning per legacy construct
-let checked = markplus_core::parse_document_with_mode(raw_md, markplus_core::ParseMode::Canonical)?;
-
-// Legacy / mixed Markdown → canonical MarkPlus text (PARSING_SPEC.md §6)
-let (canonical, warnings) = markplus_core::convert_document(raw_md)?;
-```
-
-### WebAssembly (JavaScript)
-
-```js
-import init, { get_ast, get_frontmatter, get_document_json, get_canonical_markdown } from './pkg/markplus_core.js';
-await init();
-
-// Plain markdown body → AST array JSON string
-const ast = JSON.parse(get_ast(markdownBody));
-
-// Extract raw YAML frontmatter string
-const yaml = get_frontmatter(rawMarkdown);
-
-// Raw markdown (with frontmatter) → full SiteAsset JSON string (including parsed meta!)
-const site = JSON.parse(get_document_json(rawMarkdown));
+// Canonical mode: identical AST + `canonical.*` warnings on legacy constructs
+let checked = parse_document_with_mode(raw_md, ParseMode::Canonical)?;
 
 // Legacy / mixed Markdown → canonical MarkPlus text
+let (canonical_md, warnings) = convert_document(raw_md)?;
+```
+
+### WebAssembly (JavaScript / TypeScript)
+
+```js
+import init, {
+  get_ast,
+  get_frontmatter,
+  get_document_json,
+  get_document_with_diagnostics_json,
+  get_canonical_markdown,
+  get_canonical_with_diagnostics_json,
+} from './pkg/markplus_core.js';
+
+await init();
+
+const ast = JSON.parse(get_ast(markdownBody));
+const yaml = get_frontmatter(rawMarkdown);
+const site = JSON.parse(get_document_json(rawMarkdown));
+const checked = JSON.parse(get_document_with_diagnostics_json(rawMarkdown, true));
 const canonical = get_canonical_markdown(rawMarkdown);
 ```
 
 ---
 
-## Wire format — `note.json`
+## Wire format — `note.json` (`v2.0`)
 
 ```json
 {
@@ -131,47 +134,18 @@ const canonical = get_canonical_markdown(rawMarkdown);
     "date": "2026-05-30"
   },
   "ast": [
-    { "t": "heading", "level": 1, "children": [{ "t": "text", "text": "High Frequency Core" }] },
-    { "t": "fenced",  "name": "simby", "raw": "[RFSoC] ──► [Filter]" }
+    { "t": "heading", "level": 1, "children": [{ "t": "text", "text": "High Frequency Core", "range": [2, 21] }], "range": [0, 22] },
+    { "t": "fenced", "name": "simby", "raw": "[RFSoC] ──► [Filter]", "range": [23, 56] }
   ]
 }
 ```
 
-See [`docs/ast-reference.md`](docs/ast-reference.md) for the full AST node schema.
-
 ---
 
-## Schema
+## Documentation
 
-The file [`schema/markplus-ast.v2.0.schema.json`](schema/markplus-ast.v2.0.schema.json)
-is a **JSON Schema 2020-12** document that formally defines every node type in the AST.
-
-It is the **source of truth** for both `markplus_core` (producer) and all downstream
-renderers and plugins (consumers). When a new node type is added, the schema is updated
-first — then the core, then the renderers.
-
-### Validate your AST
-
-```bash
-# Python (jsonschema)
-pip install jsonschema
-mpc core note.md | python -c "
-import sys, json
-from jsonschema import validate
-ast = json.loads(sys.stdin.read())
-schema = json.load(open('schema/markplus-ast.v2.0.schema.json'))
-validate(instance=ast, schema=schema)
-print('valid')
-"
-```
-
-See [`schema/CHANGELOG.md`](schema/CHANGELOG.md) for the schema versioning policy.
-
----
-
-## Further reading
-
-- [`docs/usage.md`](docs/usage.md) — detailed API and CLI usage
-- [`docs/ast-reference.md`](docs/ast-reference.md) — every Markdown construct mapped to its AST node
-- [`schema/markplus-ast.v2.0.schema.json`](schema/markplus-ast.v2.0.schema.json) — formal JSON Schema (machine-readable)
-- [`schema/CHANGELOG.md`](schema/CHANGELOG.md) — schema versioning history and breaking-change policy
+- [`docs/usage.md`](docs/usage.md) — User guide (Rust API, `ParseMode`, diagnostics, plugins, data helpers, and WASM)
+- [`docs/ast-reference.md`](docs/ast-reference.md) — Complete 31-node MarkPlus AST `v2.0` reference
+- [`docs/developer-guide.md`](docs/developer-guide.md) — Internal compiler pipeline, invariants, `CorePlugin` authoring, and test suites
+- [`schema/markplus-ast.v2.0.schema.json`](schema/markplus-ast.v2.0.schema.json) — Formal JSON Schema 2020-12 contract
+- [`schema/CHANGELOG.md`](schema/CHANGELOG.md) — Schema versioning history and breaking-change policy

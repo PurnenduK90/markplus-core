@@ -281,9 +281,7 @@ pub(crate) fn parse_blocks(src: &str) -> BlockTree {
             }
         }
         if unclosed.is_empty() || pass == MAX_DIRECTIVE_PASSES {
-            for id in unclosed {
-                tree.dissolve_directive(id);
-            }
+            tree.dissolve_directives(&unclosed);
             carried.append(&mut tree.diagnostics);
             carried.sort_by_key(|d| d.range.map(|r| r[0]));
             tree.diagnostics = carried;
@@ -309,7 +307,7 @@ pub(crate) fn parse_blocks_once_for_tests(src: &str) -> BlockTree {
 #[cfg(test)]
 impl BlockTree {
     pub(crate) fn dissolve_directive_for_tests(&mut self, id: usize) {
-        self.dissolve_directive(id);
+        self.dissolve_directives(&[id]);
     }
 }
 
@@ -355,47 +353,69 @@ impl BlockTree {
             .collect()
     }
 
-    /// Replaces directive `id` by a paragraph holding its opener line,
-    /// followed by its children.
-    fn dissolve_directive(&mut self, id: usize) {
-        let Kind::Directive(d) = self.nodes[id].kind.clone() else {
+    /// Batch-replaces every directive in `unclosed` by a paragraph holding its
+    /// opener line followed by its children, in linear O(N) time.
+    fn dissolve_directives(&mut self, unclosed: &[usize]) {
+        if unclosed.is_empty() {
             return;
-        };
-        let start = self.nodes[id].start;
-        let line = self.nodes[id].start_line;
-        let parent = self.nodes[id].parent;
-        let para = self.nodes.len();
-        self.nodes.push(Block {
-            kind: Kind::Paragraph,
-            start,
-            end: d.open_end,
-            start_line: line,
-            end_line: line,
-            parent,
-            children: Vec::new(),
-            lines: vec![Line {
-                synthetic: 0,
-                indent: 0,
-                start,
-                end: d.open_end,
-                prefix: start,
-            }],
-            open: false,
-            removed: false,
-        });
-        let kids = std::mem::take(&mut self.nodes[id].children);
-        for &k in &kids {
-            self.nodes[k].parent = parent;
         }
-        let pos = self.nodes[parent]
-            .children
-            .iter()
-            .position(|&c| c == id)
-            .unwrap_or(0);
-        let mut replacement = vec![para];
-        replacement.extend(kids);
-        self.nodes[parent].children.splice(pos..=pos, replacement);
-        self.nodes[id].removed = true;
+        let mut para_for: HashMap<usize, usize> = HashMap::with_capacity(unclosed.len());
+        let mut candidate_parents: Vec<usize> = Vec::new();
+        for &id in unclosed {
+            let Kind::Directive(d) = &self.nodes[id].kind else {
+                continue;
+            };
+            let open_end = d.open_end;
+            let start = self.nodes[id].start;
+            let line = self.nodes[id].start_line;
+            let parent = self.nodes[id].parent;
+            let para = self.nodes.len();
+            self.nodes.push(Block {
+                kind: Kind::Paragraph,
+                start,
+                end: open_end,
+                start_line: line,
+                end_line: line,
+                parent,
+                children: Vec::new(),
+                lines: vec![Line {
+                    synthetic: 0,
+                    indent: 0,
+                    start,
+                    end: open_end,
+                    prefix: start,
+                }],
+                open: false,
+                removed: false,
+            });
+            para_for.insert(id, para);
+            self.nodes[id].removed = true;
+            candidate_parents.push(parent);
+        }
+
+        let mut seen_parents: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<usize> = Vec::new();
+        for parent in candidate_parents {
+            if para_for.contains_key(&parent) || !seen_parents.insert(parent) {
+                continue;
+            }
+            let old_kids = std::mem::take(&mut self.nodes[parent].children);
+            let mut new_kids = Vec::with_capacity(old_kids.len() + 2);
+            stack.clear();
+            stack.extend(old_kids.into_iter().rev());
+            while let Some(child) = stack.pop() {
+                if let Some(&para) = para_for.get(&child) {
+                    self.nodes[para].parent = parent;
+                    new_kids.push(para);
+                    let grandkids = std::mem::take(&mut self.nodes[child].children);
+                    stack.extend(grandkids.into_iter().rev());
+                } else {
+                    self.nodes[child].parent = parent;
+                    new_kids.push(child);
+                }
+            }
+            self.nodes[parent].children = new_kids;
+        }
     }
 }
 
@@ -687,7 +707,7 @@ impl<'s> Parser<'s> {
             return;
         }
         self.nodes[id].open = false;
-        match self.nodes[id].kind.clone() {
+        match &self.nodes[id].kind {
             Kind::Directive(_) => self.open_directives -= 1,
             Kind::Paragraph => {
                 if !self.is_task_paragraph(id) {
@@ -710,12 +730,16 @@ impl<'s> Parser<'s> {
                 }
             }
             Kind::DefList { .. } => self.finish_def_list(id),
-            Kind::List(mut data) => {
-                data.tight = self.list_is_tight(id);
-                self.nodes[id].kind = Kind::List(data.clone());
-                for item in self.nodes[id].children.clone() {
+            Kind::List(_) => {
+                let tight = self.list_is_tight(id);
+                if let Kind::List(data) = &mut self.nodes[id].kind {
+                    data.tight = tight;
+                }
+                let child_count = self.nodes[id].children.len();
+                for i in 0..child_count {
+                    let item = self.nodes[id].children[i];
                     if let Kind::Item(d) = &mut self.nodes[item].kind {
-                        d.tight = data.tight;
+                        d.tight = tight;
                     }
                 }
             }
@@ -726,7 +750,7 @@ impl<'s> Parser<'s> {
     /// A list is loose if two items, or two block children of one item, are
     /// separated by a blank line.
     fn list_is_tight(&self, list: usize) -> bool {
-        let items: Vec<usize> = self.nodes[list].children.clone();
+        let items = &self.nodes[list].children;
         for (i, &item) in items.iter().enumerate() {
             if let Some(&next) = items.get(i + 1)
                 && self.nodes[next].start_line > self.nodes[item].end_line + 1
@@ -815,12 +839,13 @@ impl<'s> Parser<'s> {
     // ── Continuation ────────────────────────────────────────────────────
 
     fn continue_block(&mut self, id: usize) -> Continue {
-        match self.nodes[id].kind.clone() {
+        match &self.nodes[id].kind {
             Kind::Document | Kind::List(_) | Kind::Directive(_) | Kind::DefList { .. } => {
                 Continue::Matched
             }
             Kind::DefTitle => Continue::Failed,
             Kind::DefBody { indent } => {
+                let indent = *indent;
                 if self.blank {
                     if self.nodes[id].children.is_empty() {
                         // Like a list item: at most one blank line first.
@@ -850,6 +875,7 @@ impl<'s> Parser<'s> {
                 }
             }
             Kind::Item(data) => {
+                let required_indent = data.marker_offset + data.padding;
                 if self.blank {
                     if self.nodes[id].children.is_empty() {
                         // A list item can begin with at most one blank line.
@@ -859,8 +885,8 @@ impl<'s> Parser<'s> {
                         self.advance_next_nonspace();
                         Continue::Matched
                     }
-                } else if self.indent >= data.marker_offset + data.padding {
-                    self.advance_offset(data.marker_offset + data.padding, true);
+                } else if self.indent >= required_indent {
+                    self.advance_offset(required_indent, true);
                     Continue::Matched
                 } else {
                     Continue::Failed
@@ -886,11 +912,12 @@ impl<'s> Parser<'s> {
             }
             Kind::Heading { .. } | Kind::ThematicBreak => Continue::Failed,
             Kind::CodeBlock(Some(fence)) => {
+                let (fence_ch, fence_len, fence_offset) = (fence.ch, fence.len, fence.offset);
                 let rest = self.rest_from_nonspace();
                 let rb = rest.as_bytes();
-                let run = rb.iter().take_while(|&&c| c == fence.ch).count();
+                let run = rb.iter().take_while(|&&c| c == fence_ch).count();
                 if !self.indented
-                    && run >= fence.len
+                    && run >= fence_len
                     && rb[run..].iter().all(|&c| c == b' ' || c == b'\t')
                 {
                     // Closing fence: the block ends here, without the newline.
@@ -905,7 +932,7 @@ impl<'s> Parser<'s> {
                     self.tip = parent;
                     Continue::Consumed
                 } else {
-                    let mut i = fence.offset;
+                    let mut i = fence_offset;
                     while i > 0 && matches!(self.peek(self.offset), Some(b' ' | b'\t')) {
                         self.advance_offset(1, true);
                         i -= 1;
@@ -925,6 +952,7 @@ impl<'s> Parser<'s> {
                 }
             }
             Kind::HtmlBlock(t) => {
+                let t = *t;
                 if self.blank && (t == 6 || t == 7) {
                     Continue::Failed
                 } else {
@@ -1660,9 +1688,9 @@ impl<'s> Parser<'s> {
     /// Closes directive `id` if the rest of the line (after the matched
     /// containers) is `:::` or `:::/name` for it. Returns whether it did.
     fn try_directive_close(&mut self, id: usize) -> bool {
-        let Kind::Directive(d) = self.nodes[id].kind.clone() else {
+        if !matches!(self.nodes[id].kind, Kind::Directive(_)) {
             return false;
-        };
+        }
         self.find_next_nonspace();
         if self.indented {
             return false;
@@ -1673,25 +1701,35 @@ impl<'s> Parser<'s> {
             return false;
         }
         let after = rest[colons..].trim();
-        let closes = if after.is_empty() {
-            colons >= d.colons
-        } else if let Some(name) = after.strip_prefix('/') {
-            if is_valid_extension_name(name) && name != d.name {
-                self.directive_close_reported = true;
-                let at = self.line_start + self.next_nonspace;
-                self.diagnostics.push(Diagnostic::warning(
-                    "directive.mismatched_close",
-                    format!(
+        let (closes, mismatch_msg) = {
+            let Kind::Directive(d) = &self.nodes[id].kind else {
+                return false;
+            };
+            if after.is_empty() {
+                (colons >= d.colons, None)
+            } else if let Some(name) = after.strip_prefix('/') {
+                let mismatch = if is_valid_extension_name(name) && name != d.name {
+                    Some(format!(
                         "closing directive `:::/{name}` does not match open `:::{}`",
                         d.name
-                    ),
-                    Some([at, self.line_end_with_eol]),
-                ));
+                    ))
+                } else {
+                    None
+                };
+                (name == d.name && colons >= d.colons, mismatch)
+            } else {
+                (false, None)
             }
-            name == d.name && colons >= d.colons
-        } else {
-            false
         };
+        if let Some(msg) = mismatch_msg {
+            self.directive_close_reported = true;
+            let at = self.line_start + self.next_nonspace;
+            self.diagnostics.push(Diagnostic::warning(
+                "directive.mismatched_close",
+                msg,
+                Some([at, self.line_end_with_eol]),
+            ));
+        }
         if !closes {
             return false;
         }
@@ -1849,18 +1887,28 @@ impl<'s> Parser<'s> {
             return;
         }
         self.close_unmatched_blocks();
-        let kind = self.nodes[container].kind.clone();
-        if matches!(kind, Kind::Paragraph) && self.blank {
+        let (is_para, accepts_lines, opened_fence_here, delimiter_row, html_type) = {
+            let block = &self.nodes[container];
+            let kind = &block.kind;
+            (
+                matches!(kind, Kind::Paragraph),
+                kind.accepts_lines(),
+                matches!(kind, Kind::CodeBlock(Some(_))) && block.start_line == line_no,
+                matches!(kind, Kind::Table(t) if t.delimiter_line == line_no),
+                match kind {
+                    Kind::HtmlBlock(t) => Some(*t),
+                    _ => None,
+                },
+            )
+        };
+        if is_para && self.blank {
             // The empty paragraph after an alert tag (nothing to add).
-        } else if kind.accepts_lines() {
+        } else if accepts_lines {
             // The opening fence line is not content.
-            let opened_fence_here = matches!(kind, Kind::CodeBlock(Some(_)))
-                && self.nodes[container].start_line == line_no;
-            let delimiter_row = matches!(&kind, Kind::Table(t) if t.delimiter_line == line_no);
             if !opened_fence_here && !delimiter_row {
                 self.add_line();
             }
-            if let Kind::HtmlBlock(t) = kind
+            if let Some(t) = html_type
                 && (1..=5).contains(&t)
                 && scan::html_block_ends(t, &self.line[self.offset.min(self.line.len())..])
             {

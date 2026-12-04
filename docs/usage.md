@@ -1,364 +1,303 @@
-# markplus_core — Usage Guide
+# `markplus_core` — User Guide (`v2.0`)
 
-This document covers how to use `markplus_core` in all three modes:
-- **CLI** (`mpc`) — emit AST JSON from a Markdown file
-- **Rust library** — native integration for Tauri / deploy pipelines
-- **WebAssembly** — browser / PWA client-side parsing
+`markplus_core` is the universal, zero-renderer Markdown → AST (`v2.0`) compiler for the MarkPlus ecosystem. It compiles Markdown (with optional YAML frontmatter) into a deterministic, versioned JSON AST (`SiteAsset`), supports `Compat` and `Canonical` parsing modes with non-fatal diagnostics, normalizes legacy Markdown constructs into canonical MarkPlus syntax, and exposes a pure post-parse `CorePlugin` pipeline across both native and WebAssembly targets.
 
----
-
-## 1. CLI (`mpc`)
-
-`mpc` (provided by the `markplus` crate) is the main command-line interface. 
-It provides a `core` subcommand that reads a Markdown file and writes the MarkPlus AST JSON to stdout.
-
-### Examples
-
-```bash
-# Emit compact JSON
-mpc core note.md > note.json
-
-# Emit pretty JSON for inspection
-mpc core --pretty note.md | head -40
-
-# Pipe into a renderer
-mpc core note.md | my-html-renderer > note.html
-
-# Use in a deploy script
-for f in docs/*.md; do
-  stem="${f%.md}"
-  mpc core "$f" > "${stem}.json"
-done
-```
+- **AST Reference:** [`docs/ast-reference.md`](ast-reference.md)
+- **Developer & Architecture Guide:** [`docs/developer-guide.md`](developer-guide.md)
+- **Formal JSON Schema:** [`schema/markplus-ast.v2.0.schema.json`](../schema/markplus-ast.v2.0.schema.json)
 
 ---
 
-## 2. Rust library (native)
+## 1. Installation
 
-Add to `Cargo.toml`:
+### Rust (`Cargo.toml`)
 
 ```toml
 [dependencies]
-markplus_core = { path = "../markplus-core" }
-# or from registry once published:
-# markplus_core = "0.2"
+markplus_core = "2.0"
 ```
 
-### `parse_document` — full document with frontmatter
+Minimum Supported Rust Version (MSRV): **Rust 1.88** (`edition = "2024"`).
 
-Use this for the **deploy pass** — when reading raw `.md` files that may
-contain a YAML frontmatter block.
+### WebAssembly (`wasm-pack`)
+
+```bash
+wasm-pack build --target web --release
+# Generates ES module + TypeScript declarations in ./pkg/
+```
+
+### CLI (`mpc`)
+
+The command-line binary (`mpc`) lives in the top-level `markplus` facade crate rather than `markplus_core`:
+
+```bash
+mpc core note.md > note.json
+mpc core --pretty note.md
+```
+
+---
+
+## 2. Core Rust API
+
+### 2.1 Full Document Compilation (`parse_document*`)
+
+Use `parse_document` or `parse_document_with_diagnostics` when compiling raw `.md` files that may start with a UTF-8 BOM (`\u{FEFF}`) or a `---` YAML frontmatter block.
+
+- Frontmatter is stripped and parsed into `asset.meta: Option<serde_json::Value>` on **both native and `wasm32`** targets.
+- Every AST `"range": [start, end]` and `Diagnostic.range` is a 0-indexed UTF-8 byte span relative to the **stripped body** (`strip_frontmatter(raw)`).
 
 ```rust
-use markplus_core::{parse_document, CompileError};
-use std::fs;
+use markplus_core::{
+    CompileError, ParseOutput, parse_document, parse_document_with_diagnostics, strip_frontmatter,
+};
 
-fn deploy(path: &str) -> Result<(), CompileError> {
-    let raw = fs::read_to_string(path).unwrap();
-    let asset = parse_document(&raw)?;
+fn compile_markdown(raw_md: &str) -> Result<String, CompileError> {
+    // 1. Parse document + collect non-fatal warnings
+    let ParseOutput { asset, diagnostics } = parse_document_with_diagnostics(raw_md)?;
 
-    // asset.schema  — schema version (currently 1)
-    // asset.meta    — Option<serde_json::Value> from YAML frontmatter
-    // asset.ast     — Vec<serde_json::Value> block nodes
+    assert_eq!(asset.schema.major, 2);
+    assert_eq!(asset.schema.minor, 0);
 
-    let json = asset.to_json().unwrap();
-    fs::write("dist/note.json", &json).unwrap();
+    for diag in &diagnostics {
+        eprintln!("[{:?}] {}: {} ({:?})", diag.severity, diag.code, diag.message, diag.range);
+    }
 
-    // Also write the bare body for AI/LLM consumption
-    let body = markplus_core::strip_frontmatter(&raw);
-    fs::write("dist/note.md", body).unwrap();
+    // 2. Zero-copy slice of the Markdown body (BOM and frontmatter removed)
+    let _body_slice: &str = strip_frontmatter(raw_md);
 
-    Ok(())
+    // 3. Serialize SiteAsset { schema, meta, ast, plugin_data } to JSON
+    let json = asset.to_json().expect("SiteAsset serialization is infallible");
+
+    // Or if you do not need diagnostics:
+    let _asset_only = parse_document(raw_md)?;
+    Ok(json)
 }
 ```
 
-### Native: JSON validation helpers
+### 2.2 Body-Only Compilation (`parse_body*`)
 
-Native-only helpers exist under the `markplus_core::json` module to perform
-lightweight validation of `note.json` assets and to read-and-validate a JSON
-asset file.
+Use `parse_body` or `parse_body_with_diagnostics` when frontmatter has already been stripped or is known to be absent (e.g., live editor buffers or fragments). Body parsing never fails: malformed extensions degrade deterministically to plain text and record warnings.
 
 ```rust
-// Native-only example (not compiled in doctests)
-use std::path::Path;
-use markplus_core::json;
+use markplus_core::{parse_body, parse_body_with_diagnostics};
 
-let path = Path::new("dist/note.json");
-let s = std::fs::read_to_string(path).expect("read failed");
-json::validate_asset_json_str(&s).expect("schema validation failed");
-let asset = json::read_and_validate_asset(path).expect("read+validate failed");
-println!("schema = {}", asset.schema);
+let ast = parse_body("# Hello\n\nPress :[Ctrl]{kbd}.\n");
+assert_eq!(ast[0]["t"], "heading");
+
+let (ast, diagnostics) = parse_body_with_diagnostics(":::unclosed\nbody\n");
+assert_eq!(diagnostics[0].code, "directive.unclosed");
+assert_eq!(ast[0]["t"], "paragraph");
 ```
 
-### Native: CSV → table AST helper
+### 2.3 Error Handling (`CompileError`)
 
-A convenience native-only helper parses CSV files into a `table` AST node
-compatible with the MarkPlus AST (useful for ingesting spreadsheets).
-
-API (native-only):
-
-- markplus_core::csv::CsvReadOptions — configure start-line, header, row/col ranges
-- markplus_core::csv::read_csv_as_table_ast(path, &opts) -> serde_json::Value
-- markplus_core::csv::parse_csv_to_table_ast_str(csv_text, &opts) -> serde_json::Value
-
-Example:
+`CompileError` has two variants:
+1. `CompileError::InvalidFrontmatter(String)` — malformed YAML frontmatter (checked before body parsing runs).
+2. `CompileError::Plugin(PluginError)` — a registered `CorePlugin` returned an error or produced an invalid AST.
 
 ```rust
-use std::path::Path;
-use markplus_core::csv::{CsvReadOptions, read_csv_as_table_ast};
+use markplus_core::{CompileError, parse_document};
 
-let path = Path::new("data/table.csv");
-let opts = CsvReadOptions { header: true, ..Default::default() };
-let table = read_csv_as_table_ast(path, &opts).expect("csv->table failed");
-// `table` is a serde_json::Value representing a node like:
-// { "t":"table", "align": [..], "headers": [...], "rows": [[...]] }
-println!("columns = {}", table["headers"].as_array().map(|a| a.len()).unwrap_or(0));
-```
-
-### `parse_body` — pre-stripped body only
-
-Use this for **live editor preview** when the caller already holds the raw
-Markdown in memory (no frontmatter, or frontmatter already stripped).
-
-```rust
-use markplus_core::parse_body;
-
-fn preview(body: &str) -> Vec<serde_json::Value> {
-    parse_body(body)  // returns Vec<serde_json::Value>
+match parse_document(raw_md) {
+    Ok(asset) => println!("Parsed {} top-level blocks", asset.ast.len()),
+    Err(CompileError::InvalidFrontmatter(msg)) => eprintln!("Frontmatter YAML error: {msg}"),
+    Err(CompileError::Plugin(err)) => eprintln!("Plugin `{}` failed: {}", err.plugin, err.message),
 }
 ```
 
-### `strip_frontmatter` — extract body slice
+---
 
-Returns the body substring after the closing `---` delimiter, without
-allocating a new String. Useful for writing the AI-facing `.md` file.
+## 3. Parse Modes & Diagnostics
 
-```rust
-let body: &str = markplus_core::strip_frontmatter(&raw);
-```
+### 3.1 `ParseMode::Compat` vs `ParseMode::Canonical`
 
-### Parse modes
+Both modes produce the **exact same AST** for every input ("same source, same AST"). They differ only in diagnostics:
 
-Every `parse_*` function parses in `ParseMode::Compat`. `ParseMode::Canonical`
-returns the same AST plus a `canonical.*` warning for each legacy construct
-(alerts, indented code, raw HTML, wikilinks):
+- **`ParseMode::Compat` (default):** Accepts legacy/ecosystem syntax (`> [!NOTE]` alerts, `[[wikilinks]]`, 4-space indented code blocks, and raw HTML) silently, emitting warnings only on syntax fallbacks or safety caps.
+- **`ParseMode::Canonical`:** Additionally emits `canonical.*` warnings whenever a legacy construct is encountered so authors or CI linters can migrate to canonical MarkPlus syntax.
 
 ```rust
 use markplus_core::{ParseMode, parse_document_with_mode};
 
-let out = parse_document_with_mode(&raw, ParseMode::Canonical)?;
+let out = parse_document_with_mode("> [!NOTE]\n> Use [[Page]].\n", ParseMode::Canonical)?;
 for d in &out.diagnostics {
-    eprintln!("{}: {}", d.code, d.message);
+    println!("{}: {}", d.code, d.message);
+    // canonical.alert: ...
+    // canonical.wikilink: ...
 }
 ```
 
-`CompileOptions::with_parse_mode` selects the mode for `parse_document_with*`.
+### 3.2 Diagnostic Codes Reference
 
-### Converting to canonical MarkPlus
+| Code | Emitted When |
+|---|---|
+| `frontmatter.bom_stripped` | Leading UTF-8 BOM (`U+FEFF`) was stripped before parsing |
+| `directive.unclosed` | `:::name` opener reached container end without matching closer; dissolved to paragraph text |
+| `directive.mismatched_close` | `:::/other` did not match open `:::name`; kept as text |
+| `directive.stray_close` | `:::` or `:::/name` appeared with no open directive at its container level |
+| `directive.invalid_name` | `:::` opener had an invalid extension identifier |
+| `directive.max_depth` | Directive nesting exceeded `64` levels; deeper openers kept as text |
+| `widget.unclosed` | `:[label` had no matching `]{...}` before block end |
+| `widget.invalid_attrs` | `:[label]{...}` had empty `{}` or first token was not a valid widget name |
+| `attrs.invalid_key` | Attribute token inside `{...}` had an invalid key syntax |
+| `math.inline_fallback` | Display math `$$...$$` inside an inline-only container (heading, emphasis, table cell) fell back to `math_inline` |
+| `nesting.max_depth` | AST nesting exceeded `MAX_NESTING_DEPTH` (`48`); deeper children flattened safely |
+| `canonical.alert` | (`Canonical` mode) GFM alert `> [!NOTE]` used instead of `:::callout` |
+| `canonical.wikilink` | (`Canonical` mode) `[[target]]` / `![[embed]]` used instead of standard link/image |
+| `canonical.indented_code` | (`Canonical` mode) 4-space indented code block used instead of fenced ```` ``` ```` block |
+| `canonical.raw_html` | (`Canonical` mode) `html_block` or inline `raw_html` used |
+| `normalize.html_kept` | (`normalize_asset`) Raw HTML had no lossless MarkPlus equivalent (e.g. `<script>`, complex attributes) and was preserved |
+| `<plugin>.<code>` | Reported by a Stage 2 `CorePlugin` via `CorePluginContext::warn` / `report` |
+
+---
+
+## 4. Normalization & Canonical MarkPlus Emitter
+
+`markplus_core` includes a round-trip-tested AST normalizer and canonical Markdown emitter:
+
+- `normalize_asset(&mut SiteAsset) -> NormalizeReport`: Rewrites legacy constructs into canonical MarkPlus AST nodes:
+  - GFM alerts (`blockquote` with `kind`) → `:::callout {kind="..."}` directives
+  - Wikilinks (`attrs.wikilink`) → standard links/images
+  - Safe HTML wrappers (`<kbd>`, `<mark>`, `<em>`, `<strong>`, `<code>`, `<del>`, `<sup>`, `<sub>`, `<br>`, `<hr>`, `<h1>`–`<h6>`, `<p>`, `<blockquote>`, `<ul>`/`<ol>`, `<pre><code>`, `<details><summary>`, `<a>`, `<img>`, HTML comments) → native MarkPlus AST nodes/widgets/directives
+- `to_canonical_markdown(&SiteAsset) -> String`: Formats a `SiteAsset` (frontmatter + AST) into deterministic canonical MarkPlus Markdown. Re-parsing the output reproduces the normalized AST (ranges aside).
+- `convert_document(raw_md: &str) -> Result<(String, Vec<Diagnostic>), CompileError>`: Convenience pipeline running `parse_document_with_diagnostics` → `normalize_asset` → `to_canonical_markdown`.
 
 ```rust
-use markplus_core::{convert_document, normalize_asset, parse_document, to_canonical_markdown};
+use markplus_core::convert_document;
 
-// In one step: parse (Compat) → normalize → emit
-let (text, warnings) = convert_document(&raw)?;
-
-// Or step by step
-let mut asset = parse_document(&raw)?;
-let report = normalize_asset(&mut asset); // `normalize.html_kept` for HTML with no canonical form
-let text = to_canonical_markdown(&asset);
-```
-
-See `PARSING_SPEC.md` §6 for what is converted and the round-trip guarantee.
-
-### Error handling
-
-```rust
-use markplus_core::CompileError;
-
-match parse_document(&raw) {
-    Ok(asset)                            => { /* use asset */ }
-    Err(CompileError::InvalidFrontmatter(msg)) => eprintln!("bad YAML: {msg}"),
-}
-```
-
-### Data pipeline — Tauri deploy pass
-
-```text
-Raw .md file
-    │
-    ├─ parse_document()
-    │       │
-    │       ├── asset.meta     → note.json { "schema": 1, "meta": {...}, "ast": [...] }
-    │       └── asset.ast      ┘
-    │
-    └─ strip_frontmatter()     → note.body.md  (bare markdown for AI tools)
+let (canonical_md, diagnostics) = convert_document("> [!TIP]\n> Press <kbd>Ctrl</kbd>\n")?;
+// Emits:
+// :::callout {kind=tip}
+// Press :[Ctrl]{kbd}
+// :::
 ```
 
 ---
 
-## 3. WebAssembly API
+## 5. Post-Parse Plugin Pipeline (`CorePlugin`)
 
-Build the wasm package:
+Stage 1 parsing is strictly plugin-independent. Stage 2 enrichment runs deterministic, in-memory `CorePlugin` transforms over `SiteAsset`:
 
-```bash
-wasm-pack build --target web --release
-# Output: pkg/
+- Plugins can populate top-level `asset.plugin_data` (via `ensure_plugin_data`) and per-node `data` objects on `fenced`, `directive`, and `widget` nodes (via `ensure_node_data`).
+- Execution is **atomic**: if any plugin errors or produces an AST that fails `validate_plugin_output`, `asset` and `DiagnosticSink` roll back untouched.
+
+```rust
+use markplus_core::{
+    CompileOptions, CorePlugin, CorePluginContext, CorePluginRegistry, ParseMode, PluginError,
+    ensure_plugin_data, parse_document_with_plugins_and_diagnostics,
+};
+use markplus_core::json::SiteAsset;
+use serde_json::json;
+
+struct WordCountPlugin;
+
+impl CorePlugin for WordCountPlugin {
+    fn name(&self) -> &'static str {
+        "wordcount"
+    }
+
+    fn transform(&self, asset: &mut SiteAsset, _ctx: &CorePluginContext<'_>) -> Result<(), PluginError> {
+        ensure_plugin_data(asset).insert("blocks".into(), json!(asset.ast.len()));
+        Ok(())
+    }
+}
+
+let registry = CorePluginRegistry::new().with(WordCountPlugin);
+let options = CompileOptions::new()
+    .with_parse_mode(ParseMode::Canonical)
+    .with_source_path("docs/intro.md")
+    .with_root_dir("docs");
+
+let out = parse_document_with_plugins_and_diagnostics("# Title\n\nBody.\n", &registry, &options)?;
+assert_eq!(out.asset.plugin_data.unwrap()["blocks"], 2);
 ```
 
-Import in JavaScript / TypeScript:
+---
 
-```js
+## 6. Asset Validation & Data / Media Ingestion Helpers
+
+### 6.1 Structural `SiteAsset` Validation (`json` module — Native & WASM)
+
+- `validate_asset_json_str(s: &str) -> Result<(), String>`
+- `validate_asset_json_value(v: &Value) -> Result<(), String>`
+- `read_and_validate_asset(path: &Path) -> Result<SiteAsset, String>` *(native only)*
+
+### 6.2 Structured Data & Media Helpers
+
+| Function | Availability | Output AST Node |
+|---|---|---|
+| `parse_json_data_to_ast(json_str: &str) -> Result<Value, String>` | Native + WASM | Array of objects → `table`; single object → `definition_list` |
+| `read_json_data_as_ast(path: &Path) -> Result<Value, String>` | Native | File wrapper around `parse_json_data_to_ast` |
+| `parse_csv_to_table_ast_str(csv: &str, opts: &CsvReadOptions) -> Result<Value, String>` | Native | Rectangular `table` with optional header, delimiter, `row_range`, and `col_range` |
+| `read_csv_as_table_ast(path: &Path, opts: &CsvReadOptions) -> Result<Value, String>` | Native | File wrapper around `parse_csv_to_table_ast_str` |
+| `parse_code_to_fenced_ast(src: &str, lang: &str, attrs: Option<Map>) -> Value` | Native | `fenced` block node |
+| `read_code_as_fenced_ast(path: &Path, attrs: Option<Map>) -> Result<Value, String>` | Native | Detects language across 46 extensions (`extension_to_language`, `is_known_code_extension`) |
+| `parse_mermaid_to_fenced_ast(mmd: &str, attrs: Option<Map>) -> Result<Value, String>` | Native | `fenced` node with `name: "mermaid"` |
+| `read_mermaid_as_fenced_ast(path: &Path) -> Result<Value, String>` | Native | File wrapper for `.mmd` files |
+
+---
+
+## 7. WebAssembly (JavaScript / TypeScript) API
+
+```ts
 import init, {
   get_ast,
   get_frontmatter,
   get_document_json,
-  get_canonical_markdown
+  get_document_with_diagnostics_json,
+  get_canonical_markdown,
+  get_canonical_with_diagnostics_json,
 } from './pkg/markplus_core.js';
 
 await init();
+
+// 1. Body-only Markdown → JSON array of BlockNode
+const ast = JSON.parse(get_ast('# Heading\n\nBody text.\n'));
+
+// 2. Raw Markdown → raw YAML frontmatter string (or "" if none)
+const rawYaml = get_frontmatter(rawMd);
+
+// 3. Raw Markdown → SiteAsset JSON ({ schema: { major: 2, minor: 0 }, meta, ast })
+const asset = JSON.parse(get_document_json(rawMd));
+
+// 4. Raw Markdown → ParseOutput JSON ({ asset, diagnostics }) in Compat (false) or Canonical (true) mode
+const checked = JSON.parse(get_document_with_diagnostics_json(rawMd, true));
+
+// 5. Legacy / mixed Markdown → canonical MarkPlus Markdown string
+const canonicalMd = get_canonical_markdown(rawMd);
+
+// 6. Legacy / mixed Markdown → { markdown, diagnostics } JSON
+const converted = JSON.parse(get_canonical_with_diagnostics_json(rawMd));
 ```
-
-### `get_ast(body: string) → string`
-
-Parse a plain Markdown body (no frontmatter) and return the AST array as
-compact JSON.
-
-```js
-// Web client data lifecycle:
-// 1. Fetch the pre-built site asset once
-const site = await fetch('/static_api/note.json').then(r => r.json());
-
-// 2. Display meta immediately (title, tags, date)
-document.title = site.meta.title;
-
-// 3. Parse body → AST and render
-const ast = JSON.parse(get_ast(site.body));
-renderHtml(ast);
-```
-
-> **Note:** `site.body` would be a `body` field you store alongside the AST,
-> or you can re-parse from the `ast` directly in a renderer that accepts AST.
-
-### `get_frontmatter(rawMd: string) → string`
-
-Extracts and returns the raw YAML frontmatter string (or empty string if none).
-
-### `get_document_json(rawMd: string) → string`
-
-Parse a raw Markdown string (may include frontmatter) and return the full
-`SiteAsset` JSON. The frontmatter is now correctly parsed and extracted in Wasm.
-
-```js
-// Useful for in-browser live preview of raw markdown
-const site = JSON.parse(get_document_json(rawMarkdownText));
-// site.ast is ready to pass to a renderer
-// site.meta contains the parsed frontmatter JSON
-```
-
-### `get_canonical_markdown(rawMd: string) → string`
-
-Convert legacy or mixed Markdown (wikilinks, alerts, indented code, `<kbd>`,
-`<mark>`, …) into canonical MarkPlus text (`convert_document`).
 
 ---
 
-## 4. Architecture overview
+## 8. MarkPlus Syntax Quick Reference
 
-```text
-markplus_core  (this crate)
-│
-├── Parses Markdown → AST JSON
-├── Extracts YAML frontmatter → meta JSON (native only)
-└── Exports:
-    ├── parse_document()          → SiteAsset { schema, meta, ast }
-    ├── parse_body()              → Vec<Value>
-    ├── parse_*_with_mode()       → Compat / Canonical diagnostics
-    ├── convert_document()        → canonical MarkPlus text
-    ├── strip_frontmatter()       → &str
-    └── [wasm] get_ast()
-        [wasm] get_document_json()
-        [wasm] get_frontmatter()
+### Unified `{ #id .class key=val }` Attributes
+Supported on **headings** (ATX & Setext), **fenced blocks**, **container directives**, **inline widgets**, **links**, and **images**:
+- `#my-id` → `"id": "my-id"`
+- `.cls1 .cls2` → `"classes": ["cls1", "cls2"]`
+- Bare `flag` → `"attrs": { "flag": true }`
+- Lossless numbers `n=42 ratio=1.5` → JSON numbers (`zip=02134` and `ver=1.10` stay strings so leading/trailing zeroes are never lost)
+- Quoted strings `title="a \"b\""` → `"a \"b\""`
+- String arrays `items=[1, "a b", c]` → `["1", "a b", "c"]`
 
-markplus_render  (separate crate — see markplus-render/docs/usage.md)
-│
-└── Consumes AST JSON → HTML string, Typst source, or PDF bytes
-    ├── render_html(asset, template)         → HTML string
-    ├── render_typst_string(asset, template) → .typ source string
-    ├── compile_pdf(typst_src)               → PDF bytes (native + wasm)
-    └── render_to_file(asset, template, path) → writes .html / .typ / .pdf
-```
-
-The design rule: **`markplus_core` never knows about renderers or plugins**.
-The renderer decides what `name: "mermaid"` means. Unknown extension nodes
-degrade gracefully to plain code blocks in any well-written renderer.
-
----
-
-## 5. Extension syntax reference
-
-### Fenced block with attributes
-
-````markdown
-```python execute=true linenos timeout=30
-print("hello")
-```
-````
-
-→ AST: `{ "t": "fenced", "name": "python", "attrs": { "execute": "true", "linenos": true, "timeout": "30" }, "raw": "print(\"hello\")" }`
-
-All fenced blocks — whether a programming language, a diagram plugin, or
-anything else — produce the same `fenced` node shape. The renderer decides
-what to do with it.
-
-### Extended links
-
+### Container Directives
 ```markdown
-[datasheet](./rf.pdf){download=true class=doc-link}
+::::columns {#grid .two-col cols=2}
+:::col
+Left column with **rich blocks**.
+:::
+:::col
+Right column.
+:::
+::::
 ```
 
-→ AST: `{ "t": "link", "href": "./rf.pdf", "title": "", "attrs": { "download": "true", "class": "doc-link" }, "children": [...] }`
-
-Without `{...}`: works exactly as standard Markdown, no `attrs` field emitted.
-
-### Extended images
-
+### Inline Widgets
 ```markdown
-![Mixer chain](./mixer.png){width=480 class=diagram}
+Press :[**Ctrl** + `C`]{kbd .shortcut os="linux"} to copy.
 ```
-
-→ AST: `{ "t": "image", "src": "./mixer.png", "title": "", "attrs": { "width": "480", "class": "diagram" }, "children": [...] }`
-
-### Inline widgets
-
-```markdown
-:[LO]{tooltip text="Local oscillator"}
-:[beta]{badge tone=amber}
-:[gain stage]{glossary id=gain-stage}
-```
-
-→ AST: `{ "t": "widget", "name": "tooltip", "text": "LO", "attrs": { "text": "Local oscillator" } }`
-
-Widget syntax: `:[visible text]{name key=value key2="quoted value" flag}`
-
-- First token in `{...}` = widget name
-- Remaining `key=value` pairs = attrs
-- Bare tokens = boolean flags (`{ "flag": true }`)
-- Widget appears as an inline node inside `paragraph` / `heading` children
-
----
-
-## 6. Schema versioning
-
-Every `SiteAsset` carries a `schema` field:
-
-```json
-{ "schema": 1, "meta": { ... }, "ast": [ ... ] }
-```
-
-Renderers should reject or degrade gracefully when `schema` does not match
-the version they were built against. Current version: **1**.
-
-Breaking changes that bump the schema version:
-- Renaming any node's `t` field value
-- Removing a field from an existing node
-- Changing the type of an existing field
+- First token inside `{...}` must be a valid widget identifier (`[A-Za-z_][A-Za-z0-9_-]*`).
+- Bracketed label is parsed recursively as inline Markdown into `children: InlineNode[]`.

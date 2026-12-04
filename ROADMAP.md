@@ -1,68 +1,48 @@
-# markplus-core Roadmap
+# `markplus-core` Roadmap (`v2.0+`)
 
-This document outlines the current state of `markplus-core`, identifies areas for improvement, and proposes a roadmap for future development.
+This document reflects the state of `markplus-core` as of **`v2.0.0`** (native $O(N)$ parser, AST Schema `v2.0`, `CorePlugin` pipeline, and `Compat` → `Canonical` normalization) and outlines planned architectural optimizations and ecosystem milestones.
 
-## 1. Parser and AST Improvements
+---
 
-### Richer Source Maps & Diagnostics
-- **Current State**: Nodes include byte `range` arrays, but error reporting (like `CompileError::InvalidFrontmatter`) only returns a simple string.
-- **Goal**: Implement a robust diagnostic system (similar to `miette` or `codespan`) that provides precise line/column numbers and context snippets for parsing errors, especially for malformed YAML frontmatter or directive syntax.
+## 1. High-ROI Performance & Memory Optimizations
 
-### Custom YAML Parser Expansion (`yaml.rs`)
-- **Current State**: `yaml.rs` is a minimal, pure-Rust implementation designed to avoid heavyweight dependencies (`serde_yml`) and keep Wasm sizes small. It handles basic block lists and maps.
-- **Goal**: 
-  - Expand support for YAML 1.2 features, particularly multi-line strings (`|` and `>`), anchors/aliases, and inline flow mappings. Alternatively, introduce a Cargo feature flag (`full-yaml`) to optionally drop in `serde_yml` for native use-cases where binary size is less critical.
-  - Expose a `read_yaml_data_as_ast` interface to natively convert YAML data into Markdown Table and Definition List AST nodes (similar to how JSON data is handled).
+### 1.1 Typed Rust AST (`AstNode<'src>` / `AstNodeOwned`)
+- **Current State (`v2.0.0`):** `BlockTree` and `Inline` parse in linear time using compact flat `Vec` arenas, then lower into `Vec<serde_json::Value>`. Each `Value::Object` allocates a `BTreeMap<String, Value>` (~640B leaf node) plus heap-allocated `String` keys (`"t"`, `"text"`, `"range"`), accounting for ~75% of total allocations during compilation.
+- **Goal:** Emit a typed `BlockNode` / `InlineNode` enum with custom `serde::Serialize` matching `schema/markplus-ast.v2.0.schema.json` byte-for-byte, keeping `to_value()` as an opt-in bridge. Expected ~10–15× reduction in peak heap allocations and faster serialization.
 
-### Extensibility & Plugin Architecture
-- **Current State**: 
-  - The native parser (`src/parser/`, TASK-CORE-04) parses directives, widgets, math and attributes as first-class constructs; the syntax set is fixed (`ParseMode::{Compat, Canonical}` only changes diagnostics).
-  - Post-parse enrichment goes through `CorePlugin` (TASK-CORE-03).
-- **Goal**: 
-  - Expose a programmable `ParseOptions` struct so consumers (like `markplus`) can dynamically toggle markdown parsing features at runtime.
-  - Formalize an extensible plugin API. Allow consumers to register custom block/inline matchers that integrate directly into the event stream, rather than relying entirely on string masking and prepasses.
+### 1.2 Fused AST Depth Cap & Reusable Inline Scratch Buffers
+- **Current State:** `parser::inline::Inline` allocates fresh `Vec`/`HashMap` arenas per leaf block and table cell, and `depth::enforce_max_depth` + `canonical_inline_diagnostics` perform post-build walks over `Vec<Value>`.
+- **Goal:** Reuse a single `Inline` scratch struct inside `ast::Ctx` across all leaves in a document, gate Pass 4 (`extended_autolinks`) behind a 1-bit `saw_autolink_trigger` flag set during Pass 1 tokenization, and fold `MAX_NESTING_DEPTH` enforcement directly into `ast::build` / `inline::build_values`.
 
-## 2. WebAssembly (WASM) Optimizations
+### 1.3 Incremental Block Reparsing for Live Editors
+- **Current State:** `markplus-editor` re-parses the full document buffer on edits.
+- **Goal:** Leverage `BlockTree`'s exact `start_line` / `end_line` and byte `range` boundaries (plus document-wide `refs` invalidation detection) to re-parse only dirty top-level blocks during keystroke edits.
 
-### Native JS Object Serialization
-- **Current State**: The Wasm bindings (`get_document_json`, `get_ast`) serialize the AST to a JSON string in Rust, which the JavaScript client must then parse via `JSON.parse()`.
-- **Goal**: Migrate to `serde-wasm-bindgen` to serialize Rust structs directly into JavaScript objects across the Wasm boundary. This eliminates the string-parsing overhead on the client side and improves performance for large documents.
+---
 
-### Bundle Size Reduction
-- **Current State**: Standard compilation includes panic infrastructure and formatting strings.
-- **Goal**: Provide a highly optimized Wasm build profile (e.g., `wee_alloc`, `panic="abort"`, LTO) to aggressively shrink the delivered `.wasm` file size for web clients.
+## 2. WebAssembly (WASM) Footprint & Interop
 
-## 3. Schema and Ecosystem
+### 2.1 Compact HTML5 Entity Table Packing
+- **Current State:** `src/parser/entities.rs` stores `[(&str, &str); 2125]` fat-pointer tuples (~90 KB on 64-bit native, ~56 KB in `.wasm` — ~11% of the 498 KB WASM binary).
+- **Goal:** Pack entity names and UTF-8 expansions into a single contiguous static `u8` blob indexed by `[(u16, u8, u8); 2125]` (`8 B` per entry, zero pointer relocations), saving ~25–30 KB of `.wasm` binary size.
 
-### AST Schema Migration Tools
-- **Current State**: Schema is currently at `v1.2` (tracked in `SiteAsset`). Renderers are expected to strictly validate against this version.
-- **Goal**: Provide a built-in AST migration tool or compatibility layer that can automatically down-convert `v1.2` ASTs into `v1.1` ASTs, preventing ecosystem fracture as the parser evolves.
+### 2.2 Direct JS Value Transfer (`serde-wasm-bindgen`)
+- **Current State:** WASM exports (`get_document_json`, `get_ast`, `get_document_with_diagnostics_json`) return serialized JSON strings parsed via `JSON.parse()` in JS.
+- **Goal:** Evaluate optional `JsValue` exports via `serde-wasm-bindgen` alongside JSON-string exports, and tune release WASM profiles (`lto = true`, `codegen-units = 1`, `panic = "abort"`, `wasm-opt -Oz`).
 
-### HTML and Content Processing
-- **Current State**: `html_block` and `raw_html` nodes store raw string contents. 
-- **Goal**: Optionally provide a lightweight HTML sanitizer or a DOM-tree parser for HTML blocks so downstream renderers can safely process or filter embedded HTML without bringing their own HTML parsers.
+---
 
-## Proposed Next Steps
+## 3. Language, Frontmatter & Data Ingestion
 
-1. **Short-term**: Finalize the Wasm bundle optimization and evaluate `serde-wasm-bindgen`.
-2. **Medium-term**: Upgrade `yaml.rs` to support multi-line strings, which is a highly requested feature for frontmatter descriptions.
-3. **Long-term**: Decide whether runtime-toggleable syntax (`ParseOptions`) is worth giving up "same source, same AST" (PARSING_SPEC §1.1).
+### 3.1 Open Specification Refinements (`PARSING_SPEC.md`)
+- Finalize the nested colon-count closer rule (`::::outer` enclosing unclosed `:::inner` closed by `::::`).
+- Decide whether GFM extended autolinks (`www.`, bare emails) remain unconditionally active or configurable while preserving deterministic defaults.
 
-## 4. Architectural Strategy & Monetization
+### 3.2 YAML Frontmatter & Structured Data Expansion
+- **Current State:** `src/yaml.rs` is a lightweight, WASM-safe frontmatter parser supporting nested block mappings, block/flow lists, comments, escaped strings, booleans, numbers, and `null` (`MAX_YAML_DEPTH = 48`).
+- **Goal:** Add YAML block literal/folded scalars (`|` and `>`) for multi-line frontmatter descriptions, and expose `parse_yaml_data_to_ast` / `read_yaml_data_as_ast` mirroring `parse_json_data_to_ast`.
+- **Diagnostics:** Include 1-indexed `line` and `column` positions on `CompileError::InvalidFrontmatter` and `Diagnostic`.
 
-### The Workspace Approach (Text vs. Binary)
-- **Current State**: Parsers for JSON, CSV, YAML, Mermaid, and Code are baked directly into `markplus-core`.
-- **Goal**: Transition to a modular Workspace architecture. Lightweight, text-based developer formats (`markplus-json`, `markplus-csv`, `markplus-yaml`) will be split into sub-crates inside the `markplus-core` repository. Heavy, complex formats (PDF, DOCX, XLSX, OCR) will not be supported inside markplus core.
-
-### Wasm Extensibility & Feature Gating
-- **Current State**: Wasm builds include all text parsers, increasing the baseline binary size.
-- **Goal**: Implement aggressive Cargo feature flags (e.g. `features = ["json", "csv"]`). For Wasm, users can compile with `--no-default-features` to generate an ultra-lean, Markdown-only engine, or selectively opt-in to specific text formats. In the long-term, transition to a dynamic Wasm Plugin Architecture where external engines (like `markplus-excel-plugin.wasm`) can be loaded dynamically at runtime without recompiling the core.
-
-### Future Text-Based Formats
-As part of the modular workspace strategy, the following lightweight, pure-text formats are planned for native integration as optional sub-crates:
-- **TOML (`.toml`)**: Standard configuration format, crucial for frontmatter and SSG metadata.
-- **BibTeX (`.bib`) / CSL-JSON**: For academic citations and bibliography generation.
-- **PlantUML (`.puml`) & Graphviz (`.dot`)**: Text-to-diagram engines (complementing Mermaid).
-- **LaTeX (`.tex`) & Typst (`.typ`)**: Injecting standalone mathematical or typesetting equation files directly into the AST.
-- **INI / dotenv (`.env`)**: Simple key-value parsers for global template variable injection.
-*(Note: Markdown file inclusion (`:::include{file="header.md"}`) will strictly be handled by the higher-level `markplus` facade crate, keeping `markplus-core` completely decoupled from file system I/O).*
+### 3.3 Modular Data Ingestion Sub-Crates & Feature Flags
+- Introduce granular Cargo features (`csv`, `code`, `mermaid`, `json-data`) so downstream WASM consumers can build an ultra-minimal Markdown-only compiler with `--no-default-features`, and evaluate extracting standalone data/diagram adapters (`TOML`, `BibTeX`, `Typst`/`LaTeX` snippets) into workspace companion crates.
+- Remove deprecated `v1`→`v2` transitional aliases (`SiteAsset::new_v2`, `validate_asset_v2_*`, `SCHEMA_V2_*`) in `v3.0`.
