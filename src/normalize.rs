@@ -60,13 +60,47 @@ pub struct NormalizeReport {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Settings for [`normalize_asset_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizeOptions {
+    /// Extension given to a wikilink page that has none (`[[My Page]]` →
+    /// `my-page` + this). Default `".md"`; `""` gives extension-less links.
+    pub wikilink_ext: String,
+}
+
+impl Default for NormalizeOptions {
+    fn default() -> Self {
+        Self {
+            wikilink_ext: ".md".to_string(),
+        }
+    }
+}
+
+impl NormalizeOptions {
+    /// Set [`wikilink_ext`](Self::wikilink_ext). A missing leading `.` is
+    /// added (`"html"` → `".html"`).
+    pub fn with_wikilink_ext(mut self, ext: &str) -> Self {
+        self.wikilink_ext = match ext {
+            "" => String::new(),
+            e if e.starts_with('.') => e.to_string(),
+            e => format!(".{e}"),
+        };
+        self
+    }
+}
+
 /// Rewrite the Compat constructs in `asset` into canonical MarkPlus nodes
 /// (see the module documentation). Idempotent: a normalized asset is unchanged
 /// by a second call.
 pub fn normalize_asset(asset: &mut SiteAsset) -> NormalizeReport {
+    normalize_asset_with(asset, &NormalizeOptions::default())
+}
+
+/// [`normalize_asset`] with `options`.
+pub fn normalize_asset_with(asset: &mut SiteAsset, options: &NormalizeOptions) -> NormalizeReport {
     let mut report = NormalizeReport::default();
     crate::depth::enforce_max_depth(&mut asset.ast, &mut report.diagnostics);
-    normalize_nodes(&mut asset.ast, &mut report.diagnostics);
+    normalize_nodes(&mut asset.ast, &mut report.diagnostics, options);
     report
 }
 
@@ -81,11 +115,15 @@ fn range(v: &Value) -> Option<[u64; 2]> {
     Some([r.first()?.as_u64()?, r.get(1)?.as_u64()?])
 }
 
-fn normalize_nodes(nodes: &mut Vec<Value>, diagnostics: &mut Vec<Diagnostic>) {
+fn normalize_nodes(
+    nodes: &mut Vec<Value>,
+    diagnostics: &mut Vec<Diagnostic>,
+    options: &NormalizeOptions,
+) {
     pair_inline_html(nodes);
     merge_definition_lists(nodes);
     for node in nodes.iter_mut() {
-        normalize_node(node, diagnostics);
+        normalize_node(node, diagnostics, options);
     }
 }
 
@@ -128,7 +166,7 @@ fn merge_definition_lists(nodes: &mut Vec<Value>) {
     }
 }
 
-fn normalize_node(node: &mut Value, diagnostics: &mut Vec<Diagnostic>) {
+fn normalize_node(node: &mut Value, diagnostics: &mut Vec<Diagnostic>, options: &NormalizeOptions) {
     match t(node) {
         "blockquote" if node.get("kind").is_some() => {
             let obj = node.as_object_mut().expect("node object");
@@ -202,7 +240,7 @@ fn normalize_node(node: &mut Value, diagnostics: &mut Vec<Diagnostic>) {
                 "src"
             };
             if let Some(Value::String(target)) = obj.get(key) {
-                let rewritten = wikilink_target(target);
+                let rewritten = wikilink_target(target, &options.wikilink_ext);
                 obj.insert(key.into(), json!(rewritten));
             }
         }
@@ -211,13 +249,13 @@ fn normalize_node(node: &mut Value, diagnostics: &mut Vec<Diagnostic>) {
     if let Some(obj) = node.as_object_mut() {
         for key in CHILD_ARRAYS {
             if let Some(Value::Array(kids)) = obj.get_mut(key) {
-                normalize_nodes(kids, diagnostics);
+                normalize_nodes(kids, diagnostics, options);
             }
         }
         if let Some(Value::Array(rows)) = obj.get_mut("rows") {
             for row in rows {
                 if let Value::Array(cells) = row {
-                    normalize_nodes(cells, diagnostics);
+                    normalize_nodes(cells, diagnostics, options);
                 }
             }
         }
@@ -295,10 +333,10 @@ pub(crate) fn missing_html_end(html: &str) -> Option<&'static str> {
 
 // ── Wikilink targets ─────────────────────────────────────────────────────
 
-/// `Design Notes#Mixer` → `design-notes.md#mixer`. A page with a file
-/// extension (`diagram.png`, `notes.md`) keeps its name; a page-less target
-/// (`#Section`) links within the document.
-fn wikilink_target(target: &str) -> String {
+/// `Design Notes#Mixer` → `design-notes.md#mixer` (with `ext = ".md"`). A
+/// page with a file extension (`diagram.png`, `notes.md`) keeps its name; a
+/// page-less target (`#Section`) links within the document.
+fn wikilink_target(target: &str, ext: &str) -> String {
     let (page, fragment) = match target.split_once('#') {
         Some((p, f)) => (p.trim(), Some(f)),
         None => (target.trim(), None),
@@ -309,7 +347,7 @@ fn wikilink_target(target: &str) -> String {
         page.to_string()
     } else {
         let segments: Vec<String> = page.split('/').map(slug).collect();
-        format!("{}.md", segments.join("/"))
+        format!("{}{ext}", segments.join("/"))
     };
     if let Some(f) = fragment {
         out.push('#');
@@ -557,14 +595,30 @@ mod tests {
     #[test]
     fn wikilink_targets_become_markdown_paths() {
         assert_eq!(
-            wikilink_target("Design Notes#Mixer"),
+            wikilink_target("Design Notes#Mixer", ".md"),
             "design-notes.md#mixer"
         );
-        assert_eq!(wikilink_target("diagram.png"), "diagram.png");
-        assert_eq!(wikilink_target("#Local Section"), "#local-section");
-        assert_eq!(wikilink_target("Folder/My Page"), "folder/my-page.md");
-        assert_eq!(wikilink_target("v1.2 release"), "v12-release.md");
-        assert_eq!(wikilink_target("a\nb.png"), "a%0Ab.png");
+        assert_eq!(wikilink_target("diagram.png", ".md"), "diagram.png");
+        assert_eq!(wikilink_target("#Local Section", ".md"), "#local-section");
+        assert_eq!(
+            wikilink_target("Folder/My Page", ".md"),
+            "folder/my-page.md"
+        );
+        assert_eq!(wikilink_target("v1.2 release", ".md"), "v12-release.md");
+        assert_eq!(wikilink_target("a\nb.png", ".md"), "a%0Ab.png");
+        assert_eq!(wikilink_target("My Page#Top", ".html"), "my-page.html#top");
+        assert_eq!(wikilink_target("My Page", ""), "my-page");
+        assert_eq!(wikilink_target("notes.md", ".html"), "notes.md");
+
+        let ext = |e: &str| {
+            NormalizeOptions::default()
+                .with_wikilink_ext(e)
+                .wikilink_ext
+        };
+        assert_eq!(NormalizeOptions::default().wikilink_ext, ".md");
+        assert_eq!(ext("html"), ".html");
+        assert_eq!(ext(".htm"), ".htm");
+        assert_eq!(ext(""), "");
         assert_eq!(slug("  Hello,  World_again "), "hello-world-again");
     }
 

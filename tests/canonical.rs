@@ -217,6 +217,29 @@ fn canonical_text_escapes_syntax_in_text() {
     }
 }
 
+#[test]
+fn atx_heading_text_keeps_block_markers_unescaped() {
+    for (md, want) in [
+        (
+            "## 1. The One-Line Integration\n",
+            "## 1. The One-Line Integration\n",
+        ),
+        (
+            "# - dash > quote + plus = eq : colon\n",
+            "# - dash > quote + plus = eq : colon\n",
+        ),
+        ("### #tag\n", "### #tag\n"),
+        ("## 2) Two\n", "## 2) Two\n"),
+        // Setext headings start their own line: markers still escaped.
+        ("1\\. a\nb\n===\n", "1\\. a\nb\n===\n"),
+    ] {
+        assert_eq!(canonical(md).1, want, "{md:?}");
+        if let Some(f) = round_trip_failure(md) {
+            panic!("{f}");
+        }
+    }
+}
+
 /// Spec examples that do not round-trip, with the reason (may only shrink).
 const SPEC_EXCEPTIONS: &[(&str, &str)] = &[(
     "math:44",

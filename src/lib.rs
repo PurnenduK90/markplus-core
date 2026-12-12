@@ -64,7 +64,7 @@ use serde_json::Value;
 pub use canonical::to_canonical_markdown;
 pub use diagnostics::{Diagnostic, DiagnosticSeverity, ParseOutput};
 pub use json::{parse_json_data_to_ast, validate_asset_json_str, validate_asset_json_value};
-pub use normalize::{NormalizeReport, normalize_asset};
+pub use normalize::{NormalizeOptions, NormalizeReport, normalize_asset, normalize_asset_with};
 pub use parser::ParseMode;
 pub use plugin::{
     CompileOptions, CorePlugin, CorePluginContext, CorePluginRegistry, DiagnosticSink, PluginError,
@@ -234,11 +234,29 @@ pub fn parse_body(body: &str) -> Vec<Value> {
 /// normalizer's diagnostics (HTML with no canonical form is kept and reported
 /// as `normalize.html_kept`).
 pub fn convert_document(raw_md: &str) -> Result<(String, Vec<Diagnostic>), CompileError> {
+    convert_document_with(raw_md, &NormalizeOptions::default())
+}
+
+/// [`convert_document`] with [`NormalizeOptions`] (e.g. the extension given
+/// to wikilink pages).
+///
+/// ```
+/// use markplus_core::{NormalizeOptions, convert_document_with};
+///
+/// let options = NormalizeOptions::default().with_wikilink_ext(".html");
+/// let (md, _) = convert_document_with("See [[Design Notes#Mixer|Mixer]].\n", &options)?;
+/// assert_eq!(md, "See [Mixer](design-notes.html#mixer).\n");
+/// # Ok::<(), markplus_core::CompileError>(())
+/// ```
+pub fn convert_document_with(
+    raw_md: &str,
+    options: &NormalizeOptions,
+) -> Result<(String, Vec<Diagnostic>), CompileError> {
     let ParseOutput {
         mut asset,
         mut diagnostics,
     } = parse_document_with_diagnostics(raw_md)?;
-    diagnostics.extend(normalize_asset(&mut asset).diagnostics);
+    diagnostics.extend(normalize_asset_with(&mut asset, options).diagnostics);
     Ok((to_canonical_markdown(&asset), diagnostics))
 }
 

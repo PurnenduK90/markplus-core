@@ -1,5 +1,5 @@
 //! Test-only reference renderer: MarkPlus AST v2.0 -> HTML in the shape the
-//! CommonMark / GFM / pulldown-cmark spec files expect.
+//! `markplus-spec-tests` spec files expect.
 //!
 //! This is deliberately minimal and mechanical so that a spec failure points at
 //! the parser, not at rendering choices. It is not `markplus-render`.
@@ -110,6 +110,95 @@ fn common_attrs(n: &Value) -> String {
     if !classes.is_empty() {
         a.push_str(&format!(" class=\"{}\"", escape(&classes.join(" "))));
     }
+    a
+}
+
+/// Where attributes go: extension elements write every attribute as
+/// `data-<key>`; links and images keep only the safe ones (see
+/// `markplus-spec-tests/specs/attributes.txt`).
+#[derive(Clone, Copy, PartialEq)]
+enum AttrTarget {
+    Extension,
+    Link,
+    Image,
+}
+
+fn safe_attr(key: &str, target: AttrTarget) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.starts_with("data-")
+        || k.starts_with("aria-")
+        || matches!(
+            k.as_str(),
+            "lang" | "dir" | "role" | "hidden" | "tabindex" | "title"
+        )
+        || match target {
+            AttrTarget::Link => matches!(
+                k.as_str(),
+                "target" | "rel" | "hreflang" | "type" | "download" | "referrerpolicy"
+            ),
+            AttrTarget::Image => matches!(
+                k.as_str(),
+                "width" | "height" | "loading" | "decoding" | "fetchpriority" | "referrerpolicy"
+            ),
+            AttrTarget::Extension => true,
+        }
+}
+
+/// ` key="value"` for each attribute of `n` (sorted): `true` bare, `false`
+/// left out, lists joined with spaces.
+fn attr_list(n: &Value, target: AttrTarget) -> String {
+    let mut out = String::new();
+    let Some(map) = n.get("attrs").and_then(Value::as_object) else {
+        return out;
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    for key in keys {
+        let valid = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'));
+        if !valid || !safe_attr(key, target) {
+            continue;
+        }
+        let name = if target == AttrTarget::Extension && !key.starts_with("data-") {
+            format!("data-{key}")
+        } else {
+            key.clone()
+        };
+        match &map[key.as_str()] {
+            Value::Bool(true) => out.push_str(&format!(" {name}")),
+            Value::String(v) => out.push_str(&format!(" {name}=\"{}\"", escape(v))),
+            Value::Number(v) => out.push_str(&format!(" {name}=\"{v}\"")),
+            Value::Array(items) => {
+                let parts: Vec<String> = items
+                    .iter()
+                    .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+                    .collect();
+                out.push_str(&format!(" {name}=\"{}\"", escape(&parts.join(" "))));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// ` id=… class="<base> <name base>-<name> <classes>"` plus `data-*`
+/// attributes, for directives and widgets.
+fn extension_attrs(n: &Value, base: &str) -> String {
+    let mut classes = vec![base.to_string(), format!("{base}-{}", s(n, "name"))];
+    for c in arr(n, "classes").iter().filter_map(Value::as_str) {
+        if !classes.iter().any(|x| x == c) {
+            classes.push(c.to_string());
+        }
+    }
+    let mut a = String::new();
+    let id = s(n, "id");
+    if !id.is_empty() {
+        a.push_str(&format!(" id=\"{}\"", escape(id)));
+    }
+    a.push_str(&format!(" class=\"{}\"", escape(&classes.join(" "))));
+    a.push_str(&attr_list(n, AttrTarget::Extension));
     a
 }
 
@@ -268,12 +357,19 @@ impl Renderer {
                 ));
             }
             "directive" => {
+                let header = n
+                    .get("attrs")
+                    .and_then(|a| a.get("title"))
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .map_or_else(|| s(n, "name").to_uppercase(), str::to_string);
                 self.out.push_str(&format!(
-                    "<div class=\"mp-directive-{}\">\n",
-                    escape(s(n, "name"))
+                    "<div{}>\n<div class=\"mp-directive-header\">{}</div>\n<div class=\"mp-directive-body\">\n",
+                    extension_attrs(n, "mp-directive"),
+                    escape(&header)
                 ));
                 self.blocks(arr(n, "children"));
-                self.out.push_str("</div>\n");
+                self.out.push_str("</div>\n</div>\n");
             }
             t if is_inline(t) => {
                 // Stray inline at block level: render as its own paragraph.
@@ -324,6 +420,7 @@ impl Renderer {
                     self.out.push_str(&format!(" title=\"{}\"", escape(title)));
                 }
                 self.out.push_str(&common_attrs(n));
+                self.out.push_str(&attr_list(n, AttrTarget::Link));
                 self.out.push('>');
                 self.inlines(arr(n, "children"));
                 self.out.push_str("</a>");
@@ -341,6 +438,7 @@ impl Renderer {
                     self.out.push_str(&format!(" title=\"{}\"", escape(title)));
                 }
                 self.out.push_str(&common_attrs(n));
+                self.out.push_str(&attr_list(n, AttrTarget::Image));
                 self.out.push_str(" />");
             }
             "footnote_ref" => {
@@ -360,10 +458,8 @@ impl Renderer {
                 });
             }
             "widget" => {
-                self.out.push_str(&format!(
-                    "<span class=\"mp-widget-{}\">",
-                    escape(s(n, "name"))
-                ));
+                self.out
+                    .push_str(&format!("<span{}>", extension_attrs(n, "mp-widget")));
                 self.inlines(arr(n, "children"));
                 self.out.push_str("</span>");
             }

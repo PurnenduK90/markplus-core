@@ -354,7 +354,10 @@ fn heading(node: &Value, depth: usize) -> Vec<String> {
         lines.push(if level == 1 { "===" } else { "---" }.into());
         return lines;
     }
-    let mut text = text.replace('\n', " ");
+    // ATX: the text follows `## ` on one line, so `1.`, `-`, `>` … at its
+    // start cannot open a block and need no escape (`## 1. Intro`).
+    let mut text =
+        inline_string_with(arr(node, "children"), Mode::Heading, depth, false).replace('\n', " ");
     // A trailing `#` run would be read as the closing sequence.
     if text.ends_with('#') && !ends_escaped(&text[..text.len() - 1]) {
         text.insert(text.len() - 1, '\\');
@@ -553,14 +556,22 @@ struct Inl {
     mode: Mode,
     /// Inside `_…_` / `__…__`: a `_` that could close must be escaped too.
     underscore: usize,
+    /// Escape block markers (`#`, `>`, `-`, `1.`, …) at line starts. Off for
+    /// ATX heading text, which follows `## ` and cannot start a block.
+    block_markers: bool,
 }
 
 fn inline_string(nodes: &[Value], mode: Mode, depth: usize) -> String {
+    inline_string_with(nodes, mode, depth, true)
+}
+
+fn inline_string_with(nodes: &[Value], mode: Mode, depth: usize, block_markers: bool) -> String {
     let mut w = Inl {
         out: String::new(),
         line_start: true,
         mode,
         underscore: 0,
+        block_markers,
     };
     w.seq(nodes, None, depth, true);
     w.out
@@ -808,7 +819,7 @@ impl Inl {
                 i += 1;
             }
             if i < chars.len() {
-                if self.mode != Mode::Cell {
+                if self.mode != Mode::Cell && self.block_markers {
                     match chars[i] {
                         '#' | '>' | '-' | '+' | '=' | ':' => escape_at[i] = true,
                         d if d.is_ascii_digit() => {

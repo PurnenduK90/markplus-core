@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `^sup^` and `~sub~` now work inside a word (`H~2~O`, `2^10^`, `x^2^`); they followed the `_` rule and stayed text.
+
 ## [2.0.0] - 2026-12-04
 
 ### Added
@@ -29,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `CompileError` now includes `CompileError::Plugin(PluginError)` alongside `CompileError::InvalidFrontmatter(String)`.
 - Hardened `yaml.rs` frontmatter parser against single-character quote panics, deep nesting (`MAX_YAML_DEPTH = 48`), silent nested-block drops, escape sequences, and `null` scalars; frontmatter is validated before body parsing.
+- `NormalizeOptions { wikilink_ext }` with `normalize_asset_with` and `convert_document_with`: choose the extension given to `[[wikilink]]` pages (default `.md`; `""` for none). `normalize_asset` / `convert_document` are unchanged.
 - `yaml.rs` also reads a block list written at its key's own indent (`tags:` then `- a`), the empty flow map `{}`, and block scalars: `|` literal and `>` folded, with `-`/`+` chomping and an optional indentation digit.
 - Canonical frontmatter writing (`to_canonical_markdown`) now quotes keys that start with a YAML indicator character (e.g. `- a`, `[k]`) and writes empty maps as `{}` and maps or lists inside lists as nested blocks, so every frontmatter value the parser reads round-trips unchanged.
 - Deduplicated source-language extension tables in `code.rs` and clamped `csv.rs` `col_range` bounds.

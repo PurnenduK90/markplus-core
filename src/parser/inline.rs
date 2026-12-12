@@ -2505,7 +2505,9 @@ fn delim_run_can_open(s: &str, suffix: &str, run_len: usize, ix: usize, table: b
         }
     }
     let delim = suffix.as_bytes()[0];
-    if delim == b'*' && !is_punctuation(next_char) {
+    // `*`, `^` and a single `~` (sub/superscript) may open inside a word,
+    // like `H~2~O` and `2^10^`; `_` may not.
+    if intraword_delim(delim, run_len) && !is_punctuation(next_char) {
         return true;
     }
     if delim == b'~' && run_len > 1 {
@@ -2538,13 +2540,21 @@ fn delim_run_can_close(s: &str, suffix: &str, run_len: usize, ix: usize, table: 
         }
     }
     let delim = suffix.as_bytes()[0];
-    if (delim == b'*' || (delim == b'~' && run_len > 1)) && !is_punctuation(prev_char) {
+    if (intraword_delim(delim, run_len) || (delim == b'~' && run_len > 1))
+        && !is_punctuation(prev_char)
+    {
         return true;
     }
     if delim == b'~' && prev_char == '~' {
         return true;
     }
     next_char.is_whitespace() || is_punctuation(next_char)
+}
+
+/// Delimiters that open and close inside a word: `*`, `^` (superscript) and a
+/// single `~` (subscript).
+fn intraword_delim(delim: u8, run_len: usize) -> bool {
+    delim == b'*' || delim == b'^' || (delim == b'~' && run_len == 1)
 }
 
 /// Absolute URI autolink body at `start`; returns the end (after `>`) and

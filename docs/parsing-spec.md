@@ -202,8 +202,8 @@ Inside `{ ... }`, tokens are separated by whitespace or commas (respecting `'...
 | `*em*` or `_em_` | `em` | `children` | Nested `InlineNode[]` |
 | `**strong**` or `__strong__` | `strong` | `children` | Nested `InlineNode[]` |
 | `~~del~~` | `del` | `children` | Nested `InlineNode[]` |
-| `^sup^` | `sup` | `children` | Nested `InlineNode[]` |
-| `~sub~` | `sub` | `children` | Nested `InlineNode[]` |
+| `^sup^` | `sup` | `children` | Nested `InlineNode[]`. Opens and closes inside a word like `*` (`2^10^`), but not next to whitespace |
+| `~sub~` | `sub` | `children` | Nested `InlineNode[]`. A single `~` opens and closes inside a word like `*` (`H~2~O`); `~~` is strikethrough |
 | `` `code` `` | `code_span` | `text` | Backticks stripped |
 | `$formula$` | `math_inline` | `src` | Raw LaTeX source |
 | `[label](url "title"){attrs}` | `link` | `href`, `title`, `id?`, `classes?`, `attrs?`, `children` | `title` is `""` when omitted |
@@ -227,7 +227,7 @@ Conversion runs in three steps, all pure Rust and WASM-safe:
 2. `normalize_asset(&mut SiteAsset) -> NormalizeReport` rewrites the Compat nodes into canonical ones, in place.
 3. `to_canonical_markdown(&SiteAsset) -> String` writes the asset back as MarkPlus text.
 
-`convert_document(raw) -> Result<(String, Vec<Diagnostic>), CompileError>` runs all three; the WASM export is `get_canonical_markdown(raw)`.
+`convert_document(raw) -> Result<(String, Vec<Diagnostic>), CompileError>` runs all three; the WASM export is `get_canonical_markdown(raw)`. `convert_document_with(raw, &NormalizeOptions)` (and `normalize_asset_with`) take the extension for wikilink pages without one: `.md` by default, e.g. `.html` gives `[[My Page]]` → `my-page.html` (`mpc convert --wikilink-ext`).
 
 | Legacy Input | Canonical Output |
 |---|---|
