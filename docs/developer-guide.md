@@ -8,39 +8,36 @@ This guide explains the internal architecture, safety invariants, plugin extensi
 
 `markplus_core` is a two-stage, zero-renderer compiler designed to run identically on native platforms and `wasm32-unknown-unknown`:
 
-```text
-raw_md (&str)
-  │
-  ├─ 1. Frontmatter & BOM Prepass (src/parser/frontmatter.rs + src/yaml.rs)
-  │     • Zero-copy split of optional UTF-8 BOM (`\u{FEFF}`) and `---` / `...` YAML block
-  │     • Validates frontmatter YAML into `meta: Option<Value>` BEFORE parsing body
-  │
-  ├─ 2. Stage 1A — Native Block Parser (src/parser/block.rs + scan.rs + entities.rs)
-  │     • CommonMark appendix line-by-line container/leaf strategy + 4-column tab stops
-  │     • Native `:::name` / `::::` container directives, GFM tables, alerts, footnote defs, def lists
-  │     • Produces flat `BlockTree` arena (`Vec<Block>`) with zero-copy `Line` byte spans + link `RefDef` map
-  │
-  ├─ 3. Stage 1B — Native Inline Parser (src/parser/inline.rs + attrs.rs + punct.rs)
-  │     • 5-pass flat `Vec<Node>` sibling-linked arena per leaf block / table cell:
-  │       Pass 1: Tokenize text, escapes, entities, code spans, math (`$`/`$$`), raw HTML, autolinks, brackets
-  │       Pass 2: Resolve `[link]`, `![image]`, `[[wikilink]]`, `[^footnote]`, and `:[widget]{...}` brackets
-  │       Pass 3: Modulo-3 CommonMark emphasis + `~~` del + `^` sup + `~` sub delimiter stack
-  │       Pass 4: GFM extended autolinks (`www.`, `http(s)://`, `ftp://`, bare emails)
-  │       Pass 5: Coalesce adjacent text nodes & materialize `Vec<Value>` iteratively (no call-stack recursion)
-  │
-  ├─ 4. Stage 1C — Iterative AST Builder & Depth Guard (src/parser/ast.rs + src/depth.rs)
-  │     • Explicit `Vec<Frame>` stack lowers `BlockTree` → `Vec<Value>`, splits paragraphs around `$$` `math_block`
-  │     • Emits `ParseMode::Canonical` warnings (`canonical.*`) when requested
-  │     • `depth::enforce_max_depth` caps structural AST nesting at `MAX_NESTING_DEPTH = 48` iteratively
-  │
-  ├─ 5. Stage 2 — Post-Parse `CorePluginRegistry` (src/plugin.rs) [Optional]
-  │     • Runs pure `CorePlugin::transform(&mut SiteAsset, &CorePluginContext)` hooks in registration order
-  │     • Atomic snapshot/rollback + `validate_plugin_output` structural enforcement
-  │
-  └─ 6. Optional AST Normalization & Canonical Emitter (src/normalize.rs + src/canonical.rs)
-        • `normalize_asset`: rewrites Compat nodes (alerts, wikilinks, safe HTML) → canonical MarkPlus AST
-        • `to_canonical_markdown`: round-trip-safe formatter back to canonical MarkPlus text
+```mermaid
+flowchart TD
+  raw["raw_md (&str)"] --> fm
+  fm["1. Frontmatter and BOM prepass<br/>frontmatter.rs, yaml.rs<br/>zero-copy BOM and --- split, YAML → meta"]
+  fm --> block["2. Stage 1A: block parser<br/>block.rs, scan.rs, entities.rs<br/>CommonMark containers, ::: directives, tables,<br/>alerts, footnotes, definition lists → flat BlockTree arena"]
+  block --> inline["3. Stage 1B: inline parser<br/>inline.rs, attrs.rs, punct.rs<br/>5 passes: tokenize, brackets, emphasis,<br/>extended autolinks, coalesce"]
+  inline --> builder["4. Stage 1C: AST builder and depth guard<br/>ast.rs, depth.rs<br/>iterative lowering, math_block split,<br/>canonical.* warnings, MAX_NESTING_DEPTH = 48"]
+  builder --> plugins["5. Stage 2: CorePluginRegistry (optional)<br/>plugin.rs<br/>transforms in registration order,<br/>snapshot/rollback, output validation"]
+  plugins --> asset["SiteAsset"]
+  asset -.-> norm["6. normalize_asset (optional)<br/>normalize.rs<br/>Compat nodes → canonical nodes"]
+  norm -.-> canon["to_canonical_markdown<br/>canonical.rs<br/>round-trip-safe MarkPlus text"]
 ```
+
+Stage details:
+
+- **Stage 1A** works line by line with 4-column tab stops, and records
+  zero-copy `Line` byte spans plus the link reference-definition map.
+- **Stage 1B** runs per leaf block or table cell on a flat, sibling-linked
+  `Vec<Node>` arena:
+  1. tokenize text, escapes, entities, code spans, math (`$`/`$$`), raw HTML,
+     autolinks, brackets;
+  2. resolve `[link]`, `![image]`, `[[wikilink]]`, `[^footnote]` and
+     `:[widget]{...}` brackets;
+  3. modulo-3 CommonMark emphasis plus the `~~` del, `^` sup and `~` sub
+     delimiter stack;
+  4. GFM extended autolinks (`www.`, `http(s)://`, `ftp://`, bare emails);
+  5. coalesce adjacent text and materialise `Vec<Value>` iteratively (no
+     call-stack recursion).
+- **Stage 1C** lowers `BlockTree` → `Vec<Value>` with an explicit
+  `Vec<Frame>` stack; `depth::enforce_max_depth` caps nesting iteratively.
 
 ---
 
