@@ -177,7 +177,7 @@
     },
 
     "FencedNode": {
-      "description": "A fenced or indented block. Captures raw block content deterministically regardless of installed plugins.",
+      "description": "A fenced or indented code block, or a raw directive (:::mermaid, :::wavedrom, :::name {raw}). Captures raw block content deterministically regardless of installed plugins.",
       "type": "object",
       "properties": {
         "t": { "const": "fenced" },

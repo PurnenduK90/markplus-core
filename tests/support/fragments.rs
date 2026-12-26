@@ -100,6 +100,10 @@ pub const BLOCK_FRAGMENTS: &[&str] = &[
 /// Whole-line fragments mixing directives with leaf blocks and containers.
 pub const DIRECTIVE_FRAGMENTS: &[&str] = &[
     ":::note\n",
+    ":::mermaid\n",
+    "::::x {raw}\n",
+    ":::/mermaid\n",
+    "```mermaid\n",
     ":::tip {#a .b k=v}\n",
     "::::tabs\n",
     ":::\n",

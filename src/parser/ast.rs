@@ -26,7 +26,7 @@
 //! warning, in headings, terms, cells and inline containers).
 
 use super::ParseMode;
-use super::attrs::{attr_key_diagnostics, info_attr_part, parse_directive_info};
+use super::attrs::{attr_key_diagnostics, info_attr_part, is_raw_directive, parse_directive_info};
 use super::block::{self, BlockTree, Kind, Line};
 use super::inline::{self, BraceState, Ctx, LeafKind};
 use super::scan::normalize_label;
@@ -276,6 +276,8 @@ impl Builder<'_, '_> {
                 attrs.apply_to_node(&mut m, false);
                 let raw = tree.content(self.src, id);
                 m.insert("raw".into(), json!(raw.trim_end()));
+                let raw_directive =
+                    is_raw_directive(&name, m.get("attrs").and_then(|a| a.get("raw")));
                 m.insert("range".into(), range);
                 match fence {
                     None => self.legacy(
@@ -285,6 +287,14 @@ impl Builder<'_, '_> {
                         "Indented code",
                     ),
                     Some(f) => {
+                        if raw_directive && !f.is_directive() {
+                            self.legacy(
+                                node.start,
+                                node.end,
+                                "canonical.plugin_fence",
+                                &format!("A `{name}` code fence (use `:::{name}`)"),
+                            );
+                        }
                         let line_end = self.src[node.start..]
                             .find(['\n', '\r'])
                             .map_or(self.src.len(), |i| node.start + i);

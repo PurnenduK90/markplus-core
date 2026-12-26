@@ -160,6 +160,10 @@ const CASES: &[Case] = &[
         build: |n| repeat(":::a\n", n),
     },
     Case {
+        name: "unclosed raw directives",
+        build: |n| repeat(":::mermaid\nx\n:::/y\n", n),
+    },
+    Case {
         name: "directive open/close pairs",
         build: |n| repeat(":::a\nx\n:::\n", n),
     },

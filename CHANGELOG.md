@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Raw directives: `:::mermaid`, `:::wavedrom` and any `:::name {raw}` keep their body as written, in a `fenced` node. `convert_document` writes ```` ```mermaid ```` and ```` ```wavedrom ```` fences this way, and `ParseMode::Canonical` reports them as `canonical.plugin_fence`.
+
 ### Fixed
 - `^sup^` and `~sub~` now work inside a word (`H~2~O`, `2^10^`, `x^2^`); they followed the `_` rule and stayed text.
 

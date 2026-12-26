@@ -75,7 +75,7 @@ Supported on `heading`, `fenced`, `directive`, `widget`, `link`, and `image` fro
 
 ### Key Block Details
 
-- **`fenced`:** Covers backtick fences (```` ``` ````), tilde fences (`~~~`), and 4-space indented code blocks (which emit `"name": ""` and no attributes). `raw` excludes the opening/closing fence lines and strips the opening fence's indentation.
+- **`fenced`:** Covers raw directives (`:::mermaid`, `:::wavedrom`, `:::name {raw}`), backtick fences (```` ``` ````), tilde fences (`~~~`), and 4-space indented code blocks (which emit `"name": ""` and no attributes). `raw` excludes the opening/closing fence lines and strips the opening fence's indentation.
 - **`directive`:** Opened by `:::name {attrs}` (3 or more colons) and closed by `:::` (at least as many colons) or `:::/name` at the same container depth. Always parses inner content recursively into `children: BlockNode[]`.
 - **`blockquote`:** Standard `> ...` quotes omit `kind`. GFM alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) set lowercase `"kind"` and parse remaining lines into `children`.
 - **Tight vs. Loose `list_item` and `_def_body`:**

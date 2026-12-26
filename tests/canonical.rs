@@ -495,3 +495,86 @@ fn frontmatter_round_trips() {
     assert!(text.starts_with("---\n"), "{text}");
     assert!(round_trip_failure(md).is_none());
 }
+
+// ── Raw directives (parsing-spec 4.4) ────────────────────────────────────
+
+/// `body` parses to a single raw block with this name and text.
+fn raw_block(md: &str) -> (String, String) {
+    let out = parse_document_with_mode(md, ParseMode::Canonical).expect("parses");
+    assert!(out.diagnostics.is_empty(), "{md}: {:?}", out.diagnostics);
+    assert_eq!(out.asset.ast.len(), 1, "{md}: {:?}", out.asset.ast);
+    let n = &out.asset.ast[0];
+    assert_eq!(n["t"], "fenced", "{md}");
+    (
+        n["name"].as_str().unwrap().to_string(),
+        n["raw"].as_str().unwrap().to_string(),
+    )
+}
+
+#[test]
+fn raw_directive_bodies_are_verbatim() {
+    let body =
+        "{ a: \"*x* [[y]] <b>\" }\n\n    indented\n```\n# not a heading\n- - -\nA:::cls --> B";
+    for (open, close) in [
+        (":::wavedrom", ":::"),
+        (":::wavedrom {#id .c k=v}", ":::/wavedrom"),
+        (":::mermaid", ":::/mermaid"),
+        ("::::mermaid", "::::"),
+        (":::plantuml {raw}", ":::/plantuml"),
+    ] {
+        let (_, raw) = raw_block(&format!("{open}\n{body}\n{close}\n"));
+        assert_eq!(raw, body, "{open}");
+    }
+    // Shorter or differently named closers are content.
+    let (_, raw) = raw_block("::::mermaid\n:::\n::::/other\nx\n::::\n");
+    assert_eq!(raw, ":::\n::::/other\nx");
+    assert_eq!(
+        raw_block(":::mermaid\n:::\n"),
+        ("mermaid".into(), "".into())
+    );
+}
+
+#[test]
+fn raw_directives_nest_in_other_blocks() {
+    let md = ":::note\n:::mermaid\nA --> *B*\n:::\nafter\n:::\n\n> :::mermaid\n> C\n> :::\n\n- :::mermaid\n  D\n  :::\n";
+    let out = parse_document_with_mode(md, ParseMode::Canonical).expect("parses");
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let ast = &out.asset.ast;
+    assert_eq!(ast[0]["children"][0]["raw"], "A --> *B*");
+    assert_eq!(ast[0]["children"][1]["t"], "paragraph");
+    assert_eq!(ast[1]["children"][0]["raw"], "C");
+    assert_eq!(ast[2]["items"][0]["children"][0]["raw"], "D");
+    assert_eq!(round_trip_failure(md), None);
+}
+
+#[test]
+fn unclosed_raw_directive_is_text() {
+    let out = parse_document_with_mode(":::mermaid\n*a*\n", ParseMode::Compat).expect("parses");
+    let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["directive.unclosed"]);
+    assert_eq!(out.diagnostics[0].range, Some([0, 10]));
+    assert_eq!(out.asset.ast[0]["t"], "paragraph");
+    // Many of them (more than the parser re-reads for) lose no text.
+    let md = ":::mermaid\nbody\n".repeat(30);
+    let out = parse_document_with_mode(&md, ParseMode::Compat).expect("parses");
+    let json = serde_json::to_string(&out.asset.ast).unwrap();
+    assert_eq!(json.matches("body").count(), 30);
+}
+
+#[test]
+fn convert_writes_plugin_fences_as_directives() {
+    let md = "```mermaid {theme=dark}\nA:::x --> B\n:::\n```\n\n~~~wavedrom\n{}\n~~~\n\n```plantuml {raw}\n@x\n```\n\n```rust\nfn f() {}\n```\n";
+    let (text, diagnostics) = convert_document(md).expect("converts");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(
+        text,
+        "::::mermaid {theme=dark}\nA:::x --> B\n:::\n::::\n\n:::wavedrom\n{}\n:::\n\n:::plantuml {raw}\n@x\n:::\n\n```rust\nfn f() {}\n```\n"
+    );
+    assert_eq!(round_trip_failure(md), None);
+    let codes = |md: &str| -> Vec<String> {
+        let out = parse_document_with_mode(md, ParseMode::Canonical).expect("parses");
+        out.diagnostics.into_iter().map(|d| d.code).collect()
+    };
+    assert_eq!(codes(md), ["canonical.plugin_fence"; 3]);
+    assert!(codes(&text).is_empty());
+}

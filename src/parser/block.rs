@@ -27,7 +27,7 @@
 //! non-blank line (fenced code ends at its closing fence, without the newline).
 
 use super::attrs::{
-    ParsedAttrs, attr_key_diagnostics, info_attr_part, is_valid_extension_name,
+    ParsedAttrs, attr_key_diagnostics, info_attr_part, is_raw_directive, is_valid_extension_name,
     parse_directive_info, parse_info_and_attrs,
 };
 use super::scan::{self, RefDef};
@@ -83,10 +83,35 @@ pub(crate) struct Fence {
     pub info: String,
     /// Raw info string as written (trimmed).
     pub raw_info: String,
+    /// End of the opener line (without its line ending).
+    pub open_end: usize,
     pub closed: bool,
 }
 
 impl Fence {
+    /// Written as a raw directive (`:::mermaid`), not as a code fence.
+    pub(crate) fn is_directive(&self) -> bool {
+        self.ch == b':'
+    }
+
+    /// First word of the unescaped info string.
+    fn name(&self) -> &str {
+        let info = self.info.trim();
+        let end = info.find(|c: char| c.is_whitespace() || c == '{');
+        &info[..end.unwrap_or(info.len())]
+    }
+
+    /// Whether `after`, the rest of a line after enough fence characters,
+    /// leaves it a closing line: blank, or `/name` for a raw directive.
+    fn closes_with(&self, after: &str) -> bool {
+        let after = after.trim_matches([' ', '\t']);
+        after.is_empty()
+            || (self.is_directive()
+                && after
+                    .strip_prefix('/')
+                    .is_some_and(|name| name == self.name()))
+    }
+
     /// The fence's `name` (first word of the unescaped info string) and its
     /// `{ … }` / `k=v` attributes, parsed from the raw text after the name so
     /// backslashes in attribute values stay as written.
@@ -261,7 +286,8 @@ impl BlockTree {
 /// linear, normally 1 or 2 passes). Openers rejected by the depth limit stay
 /// text in later passes too. After [`MAX_DIRECTIVE_PASSES`] the remaining
 /// unclosed directives are dissolved in place: the opener line becomes a
-/// paragraph followed by the directive's children.
+/// paragraph followed by the directive's children. (A raw directive then keeps
+/// its verbatim body, like an unclosed code fence.)
 pub(crate) fn parse_blocks(src: &str) -> BlockTree {
     let mut disabled = HashSet::new();
     // Diagnostics about lines that later passes no longer see as openers.
@@ -272,13 +298,16 @@ pub(crate) fn parse_blocks(src: &str) -> BlockTree {
         let unclosed = tree.unclosed_directives();
         for &id in &unclosed {
             let n = &tree.nodes[id];
-            if let Kind::Directive(d) = &n.kind {
-                carried.push(Diagnostic::warning(
-                    "directive.unclosed",
-                    format!("unclosed directive `:::{}`", d.name),
-                    Some([n.start, d.open_end]),
-                ));
-            }
+            let (name, open_end) = match &n.kind {
+                Kind::Directive(d) => (d.name.clone(), d.open_end),
+                Kind::CodeBlock(Some(f)) => (f.name().to_string(), f.open_end),
+                _ => continue,
+            };
+            carried.push(Diagnostic::warning(
+                "directive.unclosed",
+                format!("unclosed directive `:::{name}`"),
+                Some([n.start, open_end]),
+            ));
         }
         if unclosed.is_empty() || pass == MAX_DIRECTIVE_PASSES {
             tree.dissolve_directives(&unclosed);
@@ -348,7 +377,11 @@ impl BlockTree {
         (0..self.nodes.len())
             .filter(|&i| {
                 !self.nodes[i].removed
-                    && matches!(&self.nodes[i].kind, Kind::Directive(d) if !d.closed)
+                    && match &self.nodes[i].kind {
+                        Kind::Directive(d) => !d.closed,
+                        Kind::CodeBlock(Some(f)) => f.is_directive() && !f.closed,
+                        _ => false,
+                    }
             })
             .collect()
     }
@@ -916,10 +949,7 @@ impl<'s> Parser<'s> {
                 let rest = self.rest_from_nonspace();
                 let rb = rest.as_bytes();
                 let run = rb.iter().take_while(|&&c| c == fence_ch).count();
-                if !self.indented
-                    && run >= fence_len
-                    && rb[run..].iter().all(|&c| c == b' ' || c == b'\t')
-                {
+                if !self.indented && run >= fence_len && fence.closes_with(&rest[run..]) {
                     // Closing fence: the block ends here, without the newline.
                     let close_end = self.line_start + self.line.len();
                     if let Kind::CodeBlock(Some(f)) = &mut self.nodes[id].kind {
@@ -988,8 +1018,9 @@ impl<'s> Parser<'s> {
 
         // Directive opener.
         if !self.indented && first == Some(b':') {
-            if self.try_directive_open(rest) {
-                return Start::Container;
+            match self.try_directive_open(rest) {
+                Start::None => {}
+                opened => return opened,
             }
             self.directive_line_diagnostics(rest);
         }
@@ -1112,6 +1143,7 @@ impl<'s> Parser<'s> {
                     offset: self.indent,
                     info: scan::unescape(info),
                     raw_info: info.to_string(),
+                    open_end: self.line_start + self.line.len(),
                     closed: false,
                 };
                 self.add_child(Kind::CodeBlock(Some(fence)), at);
@@ -1637,21 +1669,38 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Opens a directive if `rest` is a `:::name` opener (parsing-spec 4.4).
-    fn try_directive_open(&mut self, rest: &str) -> bool {
+    /// Opens a directive if `rest` is a `:::name` opener (parsing-spec 4.4):
+    /// a container, or a leaf for a raw directive.
+    fn try_directive_open(&mut self, rest: &str) -> Start {
         let colons = rest.bytes().take_while(|&c| c == b':').count();
         if colons < 3 {
-            return false;
+            return Start::None;
         }
         let info = rest[colons..].trim();
         if info.is_empty() || info.starts_with('/') || self.disabled.contains(&self.line_no) {
-            return false;
+            return Start::None;
         }
-        let (name, _) = parse_directive_info(info);
+        let (name, attrs) = parse_directive_info(info);
         if name.is_empty() {
-            return false;
+            return Start::None;
         }
         let open_end = self.line_start + self.line.len();
+        if is_raw_directive(&name, attrs.attrs.get("raw")) {
+            self.close_unmatched_blocks();
+            let fence = Fence {
+                ch: b':',
+                len: colons,
+                offset: self.indent,
+                info: info.to_string(),
+                raw_info: info.to_string(),
+                open_end,
+                closed: false,
+            };
+            self.add_child(Kind::CodeBlock(Some(fence)), self.next_nonspace);
+            self.advance_next_nonspace();
+            self.offset = self.line.len();
+            return Start::Leaf;
+        }
         if self.open_directives >= MAX_DIRECTIVE_DEPTH {
             self.depth_rejected.push(self.line_no);
             self.diagnostics.push(Diagnostic::warning(
@@ -1661,7 +1710,7 @@ impl<'s> Parser<'s> {
                 ),
                 Some([self.line_start + self.next_nonspace, open_end]),
             ));
-            return false;
+            return Start::None;
         }
         self.close_unmatched_blocks();
         let at = self.next_nonspace;
@@ -1682,7 +1731,7 @@ impl<'s> Parser<'s> {
             &mut self.diagnostics,
         );
         self.offset = self.line.len();
-        true
+        Start::Container
     }
 
     /// Closes directive `id` if the rest of the line (after the matched

@@ -111,6 +111,7 @@ Inside `{ ... }`, tokens are separated by whitespace or commas (respecting `'...
   - ```` ```name { #id .cls k=v } ```` ... ```` ``` ````
   - ```` ```name k=v ```` ... ```` ``` ```` (bare space-separated attrs without braces also supported)
   - `~~~name ... ~~~`
+  - `:::mermaid`, `:::wavedrom`, `:::name {raw}` … `:::` (raw directives, §4.4)
   - 4-space indented code block (`Compat` mode; `name` is `""`)
 - **Rule:** First token of the info string (up to whitespace or `{`) is `name`. Body lines are captured **verbatim** as `raw` (trailing newlines/whitespace trimmed).
 - **AST:**
@@ -133,7 +134,8 @@ Inside `{ ... }`, tokens are separated by whitespace or commas (respecting `'...
   - Closing: `:::` or `:::/name`, with **at least as many colons as the opener** (like a closing code fence). A closer only closes the innermost open directive, and only at that directive's own level: after the same container prefixes, indented `< 4`. `> :::`, `- :::` or `    :::` inside the directive is text. `:::/other` does not close `name` (`directive.mismatched_close`); a closer that closes nothing is text (`directive.stray_close`).
   - So `::::outer` / `:::inner` / `:::` / `::::` closes `inner`, then `outer`; a `::::` line while `:::inner` is innermost closes `inner`.
   - May appear at root, nested inside other directives (64 levels), or inside blockquotes, list items, definition bodies and footnote definitions.
-- **Rule:** Directive bodies are **always** parsed as MarkPlus blocks into `children: BlockNode[]` (empty `[]` if blank). An unclosed directive is not a directive: its opener line becomes text and the document is parsed again without it (`directive.unclosed`). Code and HTML blocks inside a directive keep `:::` lines verbatim.
+- **Raw directives:** `:::mermaid`, `:::wavedrom` and any `:::name {raw}` hold another language. Their body is not parsed: it is kept verbatim in a `fenced` node (§4.3), with the same `name`, attributes and `raw` as a code fence of that name. The names are fixed here, so parsing does not depend on installed plugins. The closer must have at least as many colons as the opener, so a body line of only `:::` needs a `::::` opener.
+- **Rule:** Any other directive body is **always** parsed as MarkPlus blocks into `children: BlockNode[]` (empty `[]` if blank). An unclosed directive is not a directive: its opener line becomes text and the document is parsed again without it (`directive.unclosed`). Code and HTML blocks inside a directive keep `:::` lines verbatim.
 - **AST:**
   ```json
   {
@@ -232,6 +234,7 @@ Conversion runs in three steps, all pure Rust and WASM-safe:
 | Legacy Input | Canonical Output |
 |---|---|
 | `    indented code` | ```` ```text\nindented code\n``` ```` |
+| ```` ```mermaid ````, ```` ```wavedrom ````, ```` ```name {raw} ```` | `:::mermaid`, `:::wavedrom`, `:::name {raw}` |
 | `> [!NOTE]\n> body` | `:::callout {kind=note}\nbody\n:::` |
 | `[[Design Notes#Mixer\|Mixer]]` | `[Mixer](design-notes.md#mixer)` (page and section slugged; a page with a file extension keeps its name) |
 | `![[diagram.png]]` | `![diagram.png](diagram.png)` |
@@ -336,5 +339,5 @@ Diagnostics are non-fatal warnings (`ParseOutput.diagnostics`), each with a `cod
 | `attrs.invalid_key` | An attribute key that is empty or not `[A-Za-z_:][A-Za-z0-9_.:-]*` (directives, fences, widgets, links, images, headings); the key is kept |
 | `math.inline_fallback` | Display math where only inlines are allowed (§4.9) |
 | `nesting.max_depth` | Content below 48 levels was flattened to text (§1.5) |
-| `canonical.alert`, `canonical.indented_code`, `canonical.raw_html`, `canonical.wikilink` | `ParseMode::Canonical` only: a legacy construct (§1.4) |
+| `canonical.alert`, `canonical.indented_code`, `canonical.plugin_fence`, `canonical.raw_html`, `canonical.wikilink` | `ParseMode::Canonical` only: a legacy construct (§1.4) |
 | `normalize.html_kept` | From `normalize_asset` / `convert_document`, not the parser: HTML with no canonical form is kept (§6) |

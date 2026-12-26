@@ -145,6 +145,7 @@ for d in &out.diagnostics {
 | `canonical.alert` | (`Canonical` mode) GFM alert `> [!NOTE]` used instead of `:::callout` |
 | `canonical.wikilink` | (`Canonical` mode) `[[target]]` / `![[embed]]` used instead of standard link/image |
 | `canonical.indented_code` | (`Canonical` mode) 4-space indented code block used instead of fenced ```` ``` ```` block |
+| `canonical.plugin_fence` | (`Canonical` mode) ```` ```mermaid ```` / ```` ```wavedrom ```` fence used instead of `:::mermaid` / `:::wavedrom` |
 | `canonical.raw_html` | (`Canonical` mode) `html_block` or inline `raw_html` used |
 | `normalize.html_kept` | (`normalize_asset`) Raw HTML had no lossless MarkPlus equivalent (e.g. `<script>`, complex attributes) and was preserved |
 | `<plugin>.<code>` | Reported by a Stage 2 `CorePlugin` via `CorePluginContext::warn` / `report` |

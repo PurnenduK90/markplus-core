@@ -481,6 +481,18 @@ pub(crate) fn parse_directive_info(info: &str) -> (String, ParsedAttrs) {
     (name.to_owned(), attrs)
 }
 
+/// Directives whose body is another language, not Markdown. Fixed by
+/// parsing-spec 4.4, so parsing does not depend on the installed plugins;
+/// any other directive asks for the same with a `raw` attribute.
+const RAW_DIRECTIVES: [&str; 2] = ["mermaid", "wavedrom"];
+
+/// Whether a block with this name and these attributes is written as
+/// `:::name` with a verbatim body (a `fenced` node in the AST).
+pub(crate) fn is_raw_directive(name: &str, raw_attr: Option<&Value>) -> bool {
+    RAW_DIRECTIVES.contains(&name)
+        || (raw_attr == Some(&Value::Bool(true)) && is_valid_extension_name(name))
+}
+
 /// Parse inline widget `{name #id .cls key=val}`, requiring a valid unquoted widget identifier.
 pub(crate) fn parse_widget_info(inner: &str) -> (String, ParsedAttrs) {
     let trimmed = inner.trim();

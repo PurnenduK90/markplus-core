@@ -333,7 +333,7 @@ fn directive_depth(nodes: &[Value], depth: usize) -> usize {
     }
     let mut best = 0;
     for n in nodes {
-        let own = usize::from(t(n) == "directive");
+        let own = usize::from(t(n) == "directive" || (t(n) == "fenced" && is_raw(n)));
         for key in ["children", "items"] {
             best = best.max(own + directive_depth(arr(n, key), depth + 1));
         }
@@ -370,10 +370,31 @@ fn heading(node: &Value, depth: usize) -> Vec<String> {
     }
 }
 
+/// Whether a `fenced` node is written as a raw directive (parsing-spec 4.4).
+fn is_raw(node: &Value) -> bool {
+    let flag = node.get("attrs").and_then(|a| a.get("raw"));
+    crate::parser::is_raw_directive(str_of(node, "name"), flag)
+}
+
 fn fenced(node: &Value) -> Vec<String> {
     let name = str_of(node, "name");
     let raw = str_of(node, "raw");
     let attrs = attrs_block(node);
+    if is_raw(node) {
+        // More colons than any line of the body starts with.
+        let longest = split_lines(raw)
+            .iter()
+            .map(|l| l.trim_start().bytes().take_while(|&c| c == b':').count())
+            .max()
+            .unwrap_or(0);
+        let colons = ":".repeat((longest + 1).max(3));
+        let mut lines = vec![format!("{colons}{name}{attrs}")];
+        if !raw.is_empty() {
+            lines.extend(split_lines(raw));
+        }
+        lines.push(colons);
+        return lines;
+    }
     let ch = if name.contains('`') || attrs.contains('`') {
         '~'
     } else {

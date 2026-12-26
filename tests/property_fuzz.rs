@@ -189,6 +189,9 @@ fn check_input(input: &str, validator: &jsonschema::Validator) {
 
 const FRAGMENTS: &[&str] = &[
     ":::note\n",
+    ":::wavedrom {k=v}\n",
+    ":::x {raw}\n",
+    ":::/wavedrom\n",
     "::::outer title=\"a b\"\n",
     ":::/note\n",
     ":::\n",
