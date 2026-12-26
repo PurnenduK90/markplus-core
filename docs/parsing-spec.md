@@ -241,11 +241,23 @@ Conversion runs in three steps, all pure Rust and WASM-safe:
 | `<kbd>Ctrl+C</kbd>` | `:[Ctrl+C]{kbd}` |
 | `<mark>important</mark>` | `:[important]{mark}` |
 | `<span style="color:red">err</span>` | `:[err]{color value=red}` |
-| `<b>`/`<strong>`, `<i>`/`<em>`, `<s>`/`<del>`/`<strike>`, `<sub>`, `<sup>` (no attributes) | `**…**`, `*…*`, `~~…~~`, `~…~`, `^…^` |
-| `line1<br>line2` | `line1\` + newline + `line2` |
+| `<b>`/`<strong>`, `<i>`/`<em>`, `<s>`/`<del>`/`<strike>`, `<sub>`, `<sup>` (no attributes) | `**…**`, `*…*`, `~~…~~`, `~…~`, `^…^`; whitespace at the edges moves outside |
+| `<u>text</u>` | `:[text]{u}` |
+| `<code>x</code>` holding only text | `` `x` `` |
+| `<a href="u" title="t">text</a>` (also `target`, `rel`) | `[text](u "t")` |
+| `<img src="a.png" alt="A" width="200">` (also `title`, `height`, `loading`) | `![A](a.png){width=200}` |
+| `line1<br>line2` | `line1\` + newline + `line2`; in a heading or table cell `line1:[]{br}line2`; dropped at the end of a block |
+| `<p align="center">`, `<div align="right">`, `style="text-align: …"`, `<center>` | `:::align {to=center}\n…\n:::` |
+| `<p>`, `<div>` (no attributes) | Their content |
+| `<h1>` … `<h6>`, also with `align` | `#` … `######`, inside `:::align` |
+| `<details><summary>More</summary>…</details>` | `:::callout {kind=note open=false title=More}\n…\n:::` (`open` for `<details open>`) |
+| `<video src="a.mp4" width="400">`, or with `<source>` | `:::video {src=a.mp4 width=400}\n:::`; playback options (`autoplay`, `loop`, `poster`, …) are dropped |
+| `<iframe>` of YouTube or Vimeo | `:::video {src=…}\n:::`; size and player options are dropped |
 | `<hr>` | `---` |
 | `**bold**` / `*italic*` / `` `code` `` / ```` ```lang ```` | Preserved as standard MarkPlus primitives |
 | Arbitrary HTML (`<script>`, `<table>...`, a tag with other attributes, an unpaired tag) | Preserved, with a `normalize.html_kept` warning in `NormalizeReport` |
+
+**Block HTML.** An element may open in one HTML block and close in a later one, with Markdown between them. It is converted only if every tag and attribute from its opening to its closing tag is in the table; otherwise all of it is kept. HTML directly inside a list item is converted only when it is inline, since a new paragraph could change whether the list is tight.
 
 Normalization also puts four AST shapes that Markdown cannot write into their canonical form:
 - An HTML block ends with a line break.

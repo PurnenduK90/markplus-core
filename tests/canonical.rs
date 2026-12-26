@@ -138,11 +138,11 @@ fn core05_mixed_document_converts_to_canonical_with_no_warnings() {
 
 #[test]
 fn html_without_a_canonical_form_is_kept_and_reported() {
-    let md = "<div>\nblock\n</div>\n\na <abbr title=\"x\">y</abbr> <kbd class=\"k\">K</kbd>\n";
+    let md = "<div class=\"x\">\nblock\n</div>\n\na <abbr title=\"x\">y</abbr> <kbd class=\"k\">K</kbd>\n";
     let (text, diagnostics) = convert_document(md).expect("converts");
     assert_eq!(
         text,
-        "<div>\nblock\n</div>\n\na <abbr title=\"x\">y</abbr> <kbd class=\"k\">K</kbd>\n"
+        "<div class=\"x\">\nblock\n</div>\n\na <abbr title=\"x\">y</abbr> <kbd class=\"k\">K</kbd>\n"
     );
     let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
     assert_eq!(codes, vec!["normalize.html_kept"; 5], "{diagnostics:?}");
@@ -160,6 +160,133 @@ fn inline_html_pairs_become_markplus_nodes() {
     let (text, d) = convert_document("<kbd>open and <mark>x</kbd></mark>\n").expect("converts");
     assert_eq!(text, ":[open and <mark>x]{kbd}</mark>\n");
     assert_eq!(d.len(), 2);
+}
+
+#[test]
+fn html_elements_become_markplus() {
+    for (html, want) in [
+        // Collapsible sections, on one line or around Markdown.
+        (
+            "<details><summary>More <b>info</b></summary>Text &amp; more</details>\n",
+            ":::callout {kind=note open=false title=\"More info\"}\nText & more\n:::\n",
+        ),
+        (
+            "<details open>\n<summary>More</summary>\n\n- *a*\n- b\n\n</details>\n\nafter\n",
+            ":::callout {kind=note open title=More}\n- *a*\n- b\n:::\n\nafter\n",
+        ),
+        (
+            "<details><summary>A</summary>\n\n<details><summary>B</summary>\n\nx\n\n</details>\n\n</details>\n",
+            "::::callout {kind=note open=false title=A}\n:::callout {kind=note open=false title=B}\nx\n:::\n::::\n",
+        ),
+        // Inline elements.
+        ("a <u>b *c*</u>\n", "a :[b *c*]{u}\n"),
+        ("a<br>\nb<br/> c<br>\n", "a\\\nb\\\nc\n"),
+        ("*a<br>* b\n", "*a*\\\nb\n"),
+        ("### a<br>b\n", "### a:[]{br}b\n"),
+        (
+            "| a<br>b |\n|-|\n| <u>c</u><br>d |\n",
+            "| a:[]{br}b |\n| --- |\n| :[c]{u}:[]{br}d |\n",
+        ),
+        ("a<b> b </b>c <i></i>d\n", "a **b** c d\n"),
+        ("<p>a<br/>\n<b>b</b></p>\n", "a\\\n**b**\n"),
+        ("run <code>a &lt; b</code>\n", "run `a < b`\n"),
+        (
+            "see <a href=\"/x?a=1&amp;b=2\" title=\"T\">the <b>docs</b></a>\n",
+            "see [the **docs**](/x?a=1\\&b=2 \"T\")\n",
+        ),
+        (
+            "an <img src=\"a.png\" alt=\"Alt\" width=\"200\"> image\n",
+            "an ![Alt](a.png){width=200} image\n",
+        ),
+        (
+            "<img src=\"a.png\" alt=\"Alt\" width=\"50%\" />\n",
+            "![Alt](a.png){width=50%}\n",
+        ),
+        // Alignment.
+        (
+            "<p align=\"center\">\n  <img src=\"logo.png\" width=\"200\">\n</p>\n",
+            ":::align {to=center}\n![](logo.png){width=200}\n:::\n",
+        ),
+        (
+            "<div style=\"text-align: right;\">\n\n**Bold**\n\n</div>\n",
+            ":::align {to=right}\n**Bold**\n:::\n",
+        ),
+        (
+            "<h1 align=\"center\">Title</h1>\n",
+            ":::align {to=center}\n# Title\n:::\n",
+        ),
+        ("<center>x</center>\n", ":::align {to=center}\nx\n:::\n"),
+        ("<h2>Title</h2>\n", "## Title\n"),
+        ("<div>\n\ntext\n\n</div>\n", "text\n"),
+        // Video.
+        (
+            "<video src=\"a.mp4\" controls width=\"400\"></video>\n",
+            ":::video {src=a.mp4 width=400}\n:::\n",
+        ),
+        (
+            "<video controls>\n  <source src=\"a.mp4\" type=\"video/mp4\">\n</video>\n",
+            ":::video {src=a.mp4}\n:::\n",
+        ),
+        (
+            "<iframe width=\"560\" src=\"//www.youtube.com/embed/abcdefghijk\" allowfullscreen></iframe>\n",
+            ":::video {src=https://www.youtube.com/embed/abcdefghijk}\n:::\n",
+        ),
+    ] {
+        let (text, d) = convert_document(html).expect("converts");
+        assert_eq!(text, want, "{html:?}");
+        assert!(d.is_empty(), "{html:?}: {d:?}");
+        if let Some(f) = round_trip_failure(html) {
+            panic!("{f}");
+        }
+    }
+}
+
+/// Deep nesting must not overflow the stack, and unclosed tags must not make
+/// conversion quadratic.
+#[test]
+fn hostile_html_converts_quickly() {
+    const N: usize = 5_000;
+    let start = std::time::Instant::now();
+    for md in [
+        format!("x {}y{}\n", "<b>".repeat(N), "</b>".repeat(N)),
+        format!("x {}{}\n", "a<b>(".repeat(N), ")</b>a".repeat(N)),
+        format!("x {}\n", "<u>a ".repeat(N)),
+        format!("x {}</u>\n", "<u>a ".repeat(N)),
+        "<div>\n\nx\n\n".repeat(N),
+        format!("{}{}", "<div>\n\n".repeat(7), "para\n\n".repeat(N)),
+        "<details><summary>s</summary>\n\nx\n\n".repeat(N),
+    ] {
+        convert_document(&md).expect("converts");
+    }
+    // Well under a second when linear, also unoptimized; minutes otherwise.
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
+fn html_that_would_lose_something_is_kept() {
+    for html in [
+        "<div class=\"x\">\n\ntext\n\n</div>\n",
+        "<details>\n<summary>Never closed</summary>\n\ntext\n",
+        "<details>no summary</details>\n",
+        "<p align=\"center\"><img src=\"a.png\" onerror=\"x()\"></p>\n",
+        "<p align=\"justify\">x</p>\n",
+        "<iframe src=\"https://example.com/\"></iframe>\n",
+        "<iframe src=\"https://youtube.com.example.com/embed/a\"></iframe>\n",
+        "<div>\n<script>x()</script>\n</div>\n",
+        "<div>\n<!-- note -->\ntext\n</div>\n",
+        "<table><tr><td>x</td></tr></table>\n",
+        "a <a name=\"x\">b</a>\n",
+        "a<b>(b)</b>c\n",
+        "a <a href=\"/x\">b [c](/d)</a>\n",
+        "a <img src=\"a.png\" align=\"right\">\n",
+    ] {
+        let (text, d) = convert_document(html).expect("converts");
+        assert_eq!(text, html);
+        assert!(
+            d.iter().any(|d| d.code == "normalize.html_kept"),
+            "{html:?}"
+        );
+    }
 }
 
 #[test]

@@ -34,7 +34,7 @@ use serde_json::{Map, Value};
 use crate::json::SiteAsset;
 use crate::parser::attrs::parse_typed_attr_value;
 
-const INLINE: &[&str] = &[
+pub(crate) const INLINE: &[&str] = &[
     "text",
     "em",
     "strong",
@@ -610,7 +610,7 @@ fn escape_pipes(s: &str) -> String {
     s.replace('|', "\\|")
 }
 
-fn is_punct(c: char) -> bool {
+pub(crate) fn is_punct(c: char) -> bool {
     c.is_ascii_punctuation() || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace())
 }
 

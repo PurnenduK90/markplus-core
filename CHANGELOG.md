@@ -9,8 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Raw directives: `:::mermaid`, `:::wavedrom` and any `:::name {raw}` keep their body as written, in a `fenced` node. `convert_document` writes ```` ```mermaid ```` and ```` ```wavedrom ```` fences this way, and `ParseMode::Canonical` reports them as `canonical.plugin_fence`.
+- `normalize_asset` / `convert_document` translate more HTML: `<u>`, `<code>`, `<a href>`, `<img>`, `<h1>`–`<h6>`, plain `<p>` and `<div>`, aligned blocks and `<center>` (`:::align`), `<details>` (`:::callout`), and `<video>` and YouTube or Vimeo `<iframe>` (`:::video`), also around Markdown.
 
 ### Fixed
+- `convert_document` no longer loses a `<br>` in a table cell or heading: it becomes `:[]{br}`.
+- `<br>` at the end of a line or block, and `<b> x </b>` with inner spaces, convert to working Markdown.
+- `convert_document` no longer overflows the stack on thousands of nested HTML tags, and pairs tags in linear time.
 - `^sup^` and `~sub~` now work inside a word (`H~2~O`, `2^10^`, `x^2^`); they followed the `_` rule and stayed text.
 
 ## [2.0.0] - 2026-12-04

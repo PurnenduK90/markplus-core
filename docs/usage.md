@@ -159,7 +159,7 @@ for d in &out.diagnostics {
 - `normalize_asset(&mut SiteAsset) -> NormalizeReport`: Rewrites legacy constructs into canonical MarkPlus AST nodes:
   - GFM alerts (`blockquote` with `kind`) → `:::callout {kind="..."}` directives
   - Wikilinks (`attrs.wikilink`) → standard links/images
-  - Safe HTML wrappers (`<kbd>`, `<mark>`, `<em>`, `<strong>`, `<code>`, `<del>`, `<sup>`, `<sub>`, `<br>`, `<hr>`, `<h1>`–`<h6>`, `<p>`, `<blockquote>`, `<ul>`/`<ol>`, `<pre><code>`, `<details><summary>`, `<a>`, `<img>`, HTML comments) → native MarkPlus AST nodes/widgets/directives
+  - HTML with an equivalent (`<kbd>`, `<mark>`, `<u>`, `<em>`, `<strong>`, `<code>`, `<del>`, `<sup>`, `<sub>`, `<br>`, `<hr>`, `<a>`, `<img>`, `<h1>`–`<h6>`, `<p>`, `<div>`, `<center>`, `<details>`, `<video>`, YouTube and Vimeo `<iframe>`) → native nodes, widgets and directives; the full table is in [parsing-spec §6](parsing-spec.md)
 - `to_canonical_markdown(&SiteAsset) -> String`: Formats a `SiteAsset` (frontmatter + AST) into deterministic canonical MarkPlus Markdown. Re-parsing the output reproduces the normalized AST (ranges aside).
 - `convert_document(raw_md: &str) -> Result<(String, Vec<Diagnostic>), CompileError>`: Convenience pipeline running `parse_document_with_diagnostics` → `normalize_asset` → `to_canonical_markdown`.
 

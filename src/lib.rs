@@ -47,6 +47,7 @@ pub mod csv;
 pub mod depth;
 /// Non-fatal parser diagnostics and combined [`ParseOutput`].
 pub mod diagnostics;
+mod html;
 pub mod json;
 #[cfg(not(target_arch = "wasm32"))]
 /// Mermaid logic converting .mmd definitions to SVG renderable fenced nodes.

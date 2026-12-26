@@ -29,6 +29,7 @@
 mod ast;
 pub(crate) mod attrs;
 pub(crate) use attrs::is_raw_directive;
+pub(crate) use scan::decode_entity;
 pub(crate) mod block;
 pub(crate) mod entities;
 pub(crate) mod frontmatter;
