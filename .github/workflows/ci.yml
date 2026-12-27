@@ -10,7 +10,53 @@ on:
       - main
       - dev
 
+permissions:
+  contents: read
+
 jobs:
+  # Linux tests run in the `ci` job, with coverage.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Checkout markplus-spec-tests
+        run: git clone --depth 1 https://github.com/PurnenduK90/markplus-spec-tests.git ../markplus-spec-tests
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked --no-fail-fast
+
+  # `rust-version` in Cargo.toml, and what `cargo publish` will upload.
+  minimum-rust-and-package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Checkout markplus-spec-tests
+        run: git clone --depth 1 https://github.com/PurnenduK90/markplus-spec-tests.git ../markplus-spec-tests
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo check --locked --all-targets
+
+      - run: cargo package --locked
+
   ci:
     runs-on: ubuntu-latest
 
