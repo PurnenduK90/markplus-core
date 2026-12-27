@@ -1,666 +1,170 @@
-# MarkPlus AST Reference
+# MarkPlus AST Reference (`v2.0`)
 
-Every Markdown construct maps to a JSON node with a `"t"` (type) field.
-Block nodes appear at the top level of the `ast` array. Inline nodes appear
-inside a parent node's `"children"` array.
+Every MarkPlus document compiles to a `SiteAsset` JSON payload conforming to [`schema/markplus-ast.v2.0.schema.json`](../schema/markplus-ast.v2.0.schema.json).
 
-All nodes are produced by `markplus_core::parse_document()` or
-`markplus_core::parse_body()`.
+- **Deterministic & plugin-independent:** Stage 1 parsing produces identical AST node shapes on every machine and target (`native` and `wasm32`) regardless of installed plugins.
+- **Stage 2 enrichment slots:** Post-parse `CorePlugin`s may attach structured metadata only to top-level `plugin_data` and to optional `"data"` objects on the three extensible node types: `fenced`, `directive`, and `widget`.
 
 ---
 
-## Quick index
-
-| Node `t` | Kind | Source syntax |
-|---|---|---|
-| `heading` | block | `# … ######` |
-| `paragraph` | block | plain text block |
-| `fenced` | block | `` ``` … ``` `` |
-| `blockquote` | block | `> …` |
-| `list` | block | `- …` / `1. …` |
-| `list_item` | block (child of list) | each item |
-| `table` | block | GFM table |
-| `definition_list` | block | GFM definition list |
-| `directive` | block | `:::name {attrs}` |
-| `hr` | block | `---` / `***` |
-| `html_block` | block | raw HTML block |
-| `footnote_def` | block | `[^label]: …` |
-| `math_block` | block | `$$ … $$` |
-| `raw_html` | inline | inline HTML tag |
-| `text` | inline | plain text |
-| `em` | inline | `*…*` / `_…_` |
-| `strong` | inline | `**…**` / `__…__` |
-| `del` | inline | `~~…~~` |
-| `sup` | inline | `^…^` |
-| `sub` | inline | `~…~` |
-| `code_span` | inline | `` `…` `` |
-| `math_inline` | inline | `$…$` |
-| `link` | inline | `[text](url)` |
-| `image` | inline | `![alt](src)` |
-| `widget` | inline | `:[text]{name …}` |
-| `footnote_ref` | inline | `[^label]` |
-| `task_marker` | inline | `[ ]` / `[x]` |
-| `hard_break` | inline | `  \n` or `\` + newline |
-
----
-
-## Block nodes
-
-### `heading`
-
-```markdown
-# Title
-## Section { #my-id .highlight }
-```
+## 1. Top-Level `SiteAsset` Wire Format
 
 ```json
 {
-  "t": "heading",
-  "level": 1,
-  "children": [{ "t": "text", "text": "Title" }]
+  "schema": { "major": 2, "minor": 0 },
+  "meta": {
+    "title": "RFSoC Mixer Design Notes",
+    "tags": ["rfsoc", "dsp"]
+  },
+  "ast": [ /* BlockNode[] */ ],
+  "plugin_data": {
+    "toc": [{ "level": 1, "text": "Intro", "slug": "intro" }]
+  }
 }
 ```
 
-With heading attributes (`# Title { #id .class key=val }`):
-
-```json
-{
-  "t": "heading",
-  "level": 2,
-  "id": "my-id",
-  "classes": ["highlight"],
-  "attrs": { "key": "val" },
-  "children": [{ "t": "text", "text": "Section" }]
-}
-```
-
-Fields: `level` (1–6), optional `id`, optional `classes` (array), optional `attrs` (object), `children` (inline array).
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `schema` | `{ "major": 2, "minor": 0 }` | Yes | Semantic AST contract version |
+| `meta` | `object` | No | Parsed YAML frontmatter mapping (omitted when no frontmatter is present) |
+| `ast` | `BlockNode[]` | Yes | Ordered array of top-level block nodes |
+| `plugin_data` | `object` | No | Document-level data populated by Stage 2 `CorePlugin`s |
 
 ---
 
-### `paragraph`
+## 2. Universal Node Conventions
 
-```markdown
-This is a paragraph with **bold** and a [link](url).
-```
+### 2.1 `"t"` Discriminator
+Every AST node and structural pseudo-node is a JSON object with a string `"t"` field naming one of the **31** known node types.
 
-```json
-{
-  "t": "paragraph",
-  "children": [
-    { "t": "text",   "text": "This is a paragraph with " },
-    { "t": "strong", "children": [{ "t": "text", "text": "bold" }] },
-    { "t": "text",   "text": " and a " },
-    { "t": "link",   "href": "url", "title": "", "children": [{ "t": "text", "text": "link" }] }
-  ]
-}
-```
+### 2.2 `"range": [start_byte, end_byte]`
+Parser-emitted nodes carry `"range": [start, end]`, a 2-element array of 0-indexed UTF-8 byte offsets into the **frontmatter-stripped body** (`strip_frontmatter(raw)`):
+- `0 <= start <= end <= body.len()`, always on valid UTF-8 character boundaries.
+- Every child node's range lies within its parent's range (`parent.start <= child.start && child.end <= parent.end`).
+- Sibling nodes appear in non-overlapping source order (table `_cell` and definition-list pseudo-nodes are structural wrappers).
+- Nodes synthesized by data ingestion helpers (`csv`, `json`, `code`, `mermaid`) or `normalize_asset` omit `"range"`.
 
-Fields: `children` (inline array).
+### 2.3 Shared Attribute Fields
+Supported on `heading`, `fenced`, `directive`, `widget`, `link`, and `image` from `{ #my-id .cls1 .cls2 key=val flag }`:
+- `"id"`: `string` *(omitted if unset)*
+- `"classes"`: `string[]` *(omitted if empty)*
+- `"attrs"`: `Record<string, string | number | boolean | string[]>` *(omitted if empty, except on `widget` where `"attrs"` is always present)*
 
 ---
 
-### `fenced`
+## 3. Block Nodes (`13` Top-Level + `4` Structural Pseudo-Nodes)
 
-All fenced code blocks — languages, plugins, diagrams — produce the **same**
-node shape. The renderer decides what `name` means.
+| `t` | Category | Required Fields | Optional Fields |
+|---|---|---|---|
+| `heading` | Top-level block | `level` (`1..=6`), `children` (`InlineNode[]`) | `id`, `classes`, `attrs`, `range` |
+| `paragraph` | Top-level block | `children` (`InlineNode[]`) | `range` |
+| `fenced` | Top-level block | `name` (`string`), `raw` (`string`) | `id`, `classes`, `attrs`, `data`, `range` |
+| `directive` | Top-level block | `name` (`string`), `children` (`BlockNode[]`) | `id`, `classes`, `attrs`, `data`, `range` |
+| `blockquote` | Top-level block | `children` (`BlockNode[]`) | `kind` (`"note" \| "tip" \| "important" \| "warning" \| "caution"`), `range` |
+| `list` | Top-level block | `ordered` (`bool`), `items` (`list_item[]`) | `start` (`u64`, when `ordered` is `true`), `range` |
+| `list_item` | Structural child of `list.items` | `children` (`(BlockNode \| InlineNode)[]`) | `range` |
+| `table` | Top-level block | `align` (`("none" \| "left" \| "center" \| "right")[]`), `headers` (`_cell[]`), `rows` (`_cell[][]`) | `range` |
+| `_cell` | Structural child of `table` | `children` (`InlineNode[]`) | `range` |
+| `definition_list` | Top-level block | `items` (`(_def_title \| _def_body)[]`) | `range` |
+| `_def_title` | Structural child of `definition_list.items` | `children` (`InlineNode[]`) | `range` |
+| `_def_body` | Structural child of `definition_list.items` | `children` (`(BlockNode \| InlineNode)[]`) | `range` |
+| `hr` | Top-level block | — | `range` |
+| `html_block` | Top-level block | `html` (`string`) | `range` |
+| `footnote_def` | Top-level block | `label` (`string`), `children` (`BlockNode[]`) | `range` |
+| `math_block` | Top-level block | `src` (`string`) | `range` |
 
-````markdown
-```python execute=true linenos
-print("hi")
-```
-````
+### Key Block Details
 
-```json
-{
-  "t": "fenced",
-  "name": "python",
-  "attrs": { "execute": "true", "linenos": true },
-  "raw": "print(\"hi\")"
-}
-```
+- **`fenced`:** Covers raw directives (`:::mermaid`, `:::wavedrom`, `:::name {raw}`), backtick fences (```` ``` ````), tilde fences (`~~~`), and 4-space indented code blocks (which emit `"name": ""` and no attributes). `raw` excludes the opening/closing fence lines and strips the opening fence's indentation.
+- **`directive`:** Opened by `:::name {attrs}` (3 or more colons) and closed by `:::` (at least as many colons) or `:::/name` at the same container depth. Always parses inner content recursively into `children: BlockNode[]`.
+- **`blockquote`:** Standard `> ...` quotes omit `kind`. GFM alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) set lowercase `"kind"` and parse remaining lines into `children`.
+- **Tight vs. Loose `list_item` and `_def_body`:**
+  - **Tight list / tight definition list:** Direct inline runs appear directly in `children` (and `task_marker` is the first child of `list_item.children` when `- [x]` is used).
+  - **Loose list / loose definition list:** Text runs are wrapped in `paragraph` block nodes inside `children` (and `task_marker` is prepended as the first child of the first `paragraph` when present).
+- **`math_block`:** Standalone or paragraph-splitting `$$ ... $$` display math. If `$$ ... $$` is written inside a `heading`, emphasis span, or table `_cell` where block nodes are invalid, the parser emits `math_inline` instead and records diagnostic `math.inline_fallback`.
 
-````markdown
-```mermaid theme=dark
-graph TD
-A --> B
-```
-````
+### Block Examples
 
-```json
-{
-  "t": "fenced",
-  "name": "mermaid",
-  "attrs": { "theme": "dark" },
-  "raw": "graph TD\nA --> B"
-}
-```
-
-Indented code blocks:
-
-```json
-{ "t": "fenced", "name": "", "attrs": {}, "raw": "indented content" }
-```
-
-Fields: `name` (string, empty for indented), `attrs` (object, may be empty), `raw` (string, trailing whitespace trimmed).
-
-**Attr syntax:** first whitespace-separated token after the language name is the key=value list.
-- `key=value` → `"key": "value"`
-- bare `flag` → `"flag": true`
-- `key="quoted value"` → `"key": "quoted value"`
-
----
-
-### `blockquote`
-
-```markdown
-> Regular quote
-
-> [!NOTE]
-> GFM alert note
-```
-
-```json
-{ "t": "blockquote", "children": [...] }
-```
-
-With GFM alert kind:
-
-```json
-{ "t": "blockquote", "kind": "note", "children": [...] }
-```
-
-`kind` values: `"note"`, `"tip"`, `"important"`, `"warning"`, `"caution"`.
-
-Fields: optional `kind`, `children` (block array from the quote body).
-
----
-
-### `list`
-
-```markdown
-- alpha
-- beta
-
-1. first
-2. second
-```
-
-```json
-{
-  "t": "list",
-  "ordered": false,
-  "items": [
-    { "t": "list_item", "children": [{ "t": "paragraph", "children": [...] }] },
-    { "t": "list_item", "children": [...] }
-  ]
-}
-```
-
-Ordered list:
-
-```json
-{ "t": "list", "ordered": true, "start": 1, "items": [...] }
-```
-
-Fields: `ordered` (bool), optional `start` (number, only when ordered), `items` (array of `list_item`).
-
----
-
-### `list_item`
-
-Child of `list`. Contains block-level children (paragraphs, nested lists, etc.).
-
-```json
-{ "t": "list_item", "children": [ ... ] }
-```
-
-Task list items include a `task_marker` as the first inline child of their paragraph:
-
-```markdown
-- [ ] unchecked
-- [x] checked
-```
-
-```json
-{
-  "t": "list_item",
-  "children": [{
-    "t": "paragraph",
-    "children": [
-      { "t": "task_marker", "checked": false },
-      { "t": "text", "text": " unchecked" }
-    ]
-  }]
-}
-```
-
----
-
-### `table`
-
-```markdown
-| Name   | Value | Unit |
-|--------|-------|------|
-| Gain   | 12    | dB   |
-```
-
-```json
-{
-  "t": "table",
-  "align": ["none", "none", "none"],
-  "headers": [
-    { "t": "_cell", "children": [{ "t": "text", "text": "Name" }] },
-    { "t": "_cell", "children": [{ "t": "text", "text": "Value" }] },
-    { "t": "_cell", "children": [{ "t": "text", "text": "Unit" }] }
-  ],
-  "rows": [
-    [
-      { "t": "_cell", "children": [{ "t": "text", "text": "Gain" }] },
-      { "t": "_cell", "children": [{ "t": "text", "text": "12" }] },
-      { "t": "_cell", "children": [{ "t": "text", "text": "dB" }] }
-    ]
-  ]
-}
-```
-
-`align` values per column: `"left"`, `"right"`, `"center"`, `"none"`.
-
-Fields: `align` (array), `headers` (array of `_cell`), `rows` (array of arrays of `_cell`).
-
----
-
-### `definition_list`
-
-```markdown
-Term
-: Definition one
-: Definition two
-```
-
-```json
-{
-  "t": "definition_list",
-  "items": [
-    { "t": "_def_title", "children": [{ "t": "text", "text": "Term" }] },
-    { "t": "_def_body",  "children": [{ "t": "text", "text": "Definition one" }] },
-    { "t": "_def_body",  "children": [{ "t": "text", "text": "Definition two" }] }
-  ]
-}
-```
-
----
-
-### `directive`
-
-Custom MarkPlus block extension.
-
-```markdown
-:::callout {type="warning"}
-This is a warning block.
-:::
-```
-
+#### `directive` & `fenced`
 ```json
 {
   "t": "directive",
   "name": "callout",
-  "attrs": { "type": "warning" },
+  "attrs": { "kind": "warning" },
   "children": [
-    { "t": "paragraph", "children": [{ "t": "text", "text": "This is a warning block." }] }
-  ]
+    {
+      "t": "fenced",
+      "name": "python",
+      "id": "py-1",
+      "classes": ["linenos"],
+      "attrs": { "highlight": ["1", "3"], "linenos": true },
+      "raw": "print(\"hi\")",
+      "range": [29, 89]
+    }
+  ],
+  "range": [0, 93]
 }
 ```
 
-Syntax: `:::name {key=val}` ... `:::` or `:::/name`. 
-
-Fields: `name`, `attrs`, `children` (block array).
-
----
-
-### `hr`
-
-```markdown
----
-```
-
-```json
-{ "t": "hr" }
-```
-
----
-
-### `math_block`
-
-```markdown
-$$
-\int_0^\infty e^{-x} dx = 1
-$$
-```
-
-```json
-{ "t": "math_block", "src": "\\int_0^\\infty e^{-x} dx = 1\n" }
-```
-
-Fields: `src` (raw LaTeX string, including whitespace as emitted by the parser).
-
----
-
-### `html_block`
-
-```markdown
-<div class="callout">
-Custom HTML block.
-</div>
-```
-
-```json
-{ "t": "html_block", "html": "<div class=\"callout\">\nCustom HTML block.\n</div>\n" }
-```
-
-Fields: `html` (raw HTML string).
-
----
-
-### `footnote_def`
-
-```markdown
-[^1]: Footnote body text here.
-```
-
+#### `table` & `_cell`
 ```json
 {
-  "t": "footnote_def",
-  "label": "1",
-  "children": [{ "t": "paragraph", "children": [...] }]
+  "t": "table",
+  "align": ["left", "right"],
+  "headers": [
+    { "t": "_cell", "children": [{ "t": "text", "text": "Name", "range": [2, 6] }], "range": [1, 7] },
+    { "t": "_cell", "children": [{ "t": "text", "text": "Gain", "range": [9, 13] }], "range": [8, 14] }
+  ],
+  "rows": [
+    [
+      { "t": "_cell", "children": [{ "t": "text", "text": "LNA", "range": [31, 34] }], "range": [30, 35] },
+      { "t": "_cell", "children": [{ "t": "text", "text": "18 dB", "range": [37, 42] }], "range": [36, 43] }
+    ]
+  ],
+  "range": [0, 45]
 }
 ```
 
----
-
-## Inline nodes
-
-Inline nodes appear inside a parent's `children` array.
-
----
-
-### `text`
-
-Plain text content.
-
-```json
-{ "t": "text", "text": "Hello, world!" }
-```
-
----
-
-### `em`
-
-```markdown
-*italic* or _italic_
-```
-
-```json
-{ "t": "em", "children": [{ "t": "text", "text": "italic" }] }
-```
-
----
-
-### `strong`
-
-```markdown
-**bold** or __bold__
-```
-
-```json
-{ "t": "strong", "children": [{ "t": "text", "text": "bold" }] }
-```
-
----
-
-### `del`
-
-```markdown
-~~strikethrough~~
-```
-
-```json
-{ "t": "del", "children": [{ "t": "text", "text": "strikethrough" }] }
-```
-
----
-
-### `sup`
-
-```markdown
-^superscript^
-```
-
-```json
-{ "t": "sup", "children": [{ "t": "text", "text": "superscript" }] }
-```
-
----
-
-### `sub`
-
-```markdown
-~subscript~
-```
-
-> Note: `~` is subscript when `ENABLE_SUBSCRIPT` is on (enabled by default).
-> Use `~~double~~ ` for strikethrough instead.
-
-```json
-{ "t": "sub", "children": [{ "t": "text", "text": "subscript" }] }
-```
-
----
-
-### `code_span`
-
-```markdown
-`inline code`
-```
-
-```json
-{ "t": "code_span", "text": "inline code" }
-```
-
----
-
-### `math_inline`
-
-```markdown
-$E = mc^2$
-```
-
-```json
-{ "t": "math_inline", "src": "E = mc^2" }
-```
-
----
-
-### `link`
-
-```markdown
-[text](https://example.com "title")
-```
-
+#### `definition_list`, `_def_title`, & `_def_body`
 ```json
 {
-  "t": "link",
-  "href": "https://example.com",
-  "title": "title",
-  "children": [{ "t": "text", "text": "text" }]
+  "t": "definition_list",
+  "items": [
+    { "t": "_def_title", "children": [{ "t": "text", "text": "LO", "range": [0, 2] }], "range": [0, 3] },
+    { "t": "_def_body", "children": [{ "t": "text", "text": "Local oscillator", "range": [5, 21] }], "range": [3, 22] }
+  ],
+  "range": [0, 22]
 }
 ```
 
-With extended attributes:
-
-```markdown
-[datasheet](./rf.pdf){download=true class=doc-link}
-```
-
-```json
-{
-  "t": "link",
-  "href": "./rf.pdf",
-  "title": "",
-  "attrs": { "download": "true", "class": "doc-link" },
-  "children": [{ "t": "text", "text": "datasheet" }]
-}
-```
-
-Fields: `href`, `title`, optional `attrs`, `children` (inline, the link label text).
-
 ---
 
-### `image`
+## 4. Inline Nodes (`15` Types)
 
-```markdown
-![alt text](./image.png "caption")
-```
+| `t` | Syntax | Required Fields | Optional Fields |
+|---|---|---|---|
+| `text` | Plain text & resolved escapes/entities | `text` (`string`) | `range` |
+| `em` | `*em*` / `_em_` | `children` (`InlineNode[]`) | `range` |
+| `strong` | `**strong**` / `__strong__` | `children` (`InlineNode[]`) | `range` |
+| `del` | `~~strikethrough~~` | `children` (`InlineNode[]`) | `range` |
+| `sup` | `^superscript^` | `children` (`InlineNode[]`) | `range` |
+| `sub` | `~subscript~` | `children` (`InlineNode[]`) | `range` |
+| `code_span` | `` `code` `` | `text` (`string`) | `range` |
+| `math_inline` | `$E = mc^2$` | `src` (`string`) | `range` |
+| `link` | `[label](href "title"){attrs}`, `<autolink>`, `[[wikilink]]` | `href` (`string`), `title` (`string`), `children` (`InlineNode[]`) | `id`, `classes`, `attrs`, `range` |
+| `image` | `![alt](src "title"){attrs}`, `![[embed.png]]` | `src` (`string`), `title` (`string`), `children` (`InlineNode[]`) | `id`, `classes`, `attrs`, `range` |
+| `widget` | `:[inline]{name #id .cls k=v}` | `name` (`string`), `attrs` (`object`), `children` (`InlineNode[]`) | `id`, `classes`, `data`, `range` |
+| `footnote_ref` | `[^label]` | `label` (`string`) | `range` |
+| `task_marker` | `- [ ] ` / `- [x] ` | `checked` (`bool`) | `range` |
+| `hard_break` | Two trailing spaces + `\n` or `\` + `\n` | — | `range` |
+| `raw_html` | Inline `<tag>`, `</tag>`, `<!-- ... -->` | `html` (`string`) | `range` |
 
-```json
-{
-  "t": "image",
-  "src": "./image.png",
-  "title": "caption",
-  "children": [{ "t": "text", "text": "alt text" }]
-}
-```
+### Key Inline Details
 
-With extended attributes:
-
-```markdown
-![Mixer chain](./mixer.png){width=480 class=diagram}
-```
-
-```json
-{
-  "t": "image",
-  "src": "./mixer.png",
-  "title": "",
-  "attrs": { "width": "480", "class": "diagram" },
-  "children": [{ "t": "text", "text": "Mixer chain" }]
-}
-```
-
-Fields: `src`, `title`, optional `attrs`, `children` (inline, the alt text nodes).
-
----
-
-### `widget`
-
-MarkPlus inline extension for custom components.
-
-```markdown
-:[LO]{tooltip text="Local oscillator"}
-:[beta]{badge tone=amber}
-:[gain stage]{glossary id=gain-stage}
-```
-
-```json
-{ "t": "widget", "name": "tooltip", "text": "LO", "attrs": { "text": "Local oscillator" } }
-{ "t": "widget", "name": "badge",   "text": "beta", "attrs": { "tone": "amber" } }
-{ "t": "widget", "name": "glossary","text": "gain stage", "attrs": { "id": "gain-stage" } }
-```
-
-Syntax: `:[visible text]{name key=value key2="quoted value" flag}`
-
-- First token in `{...}` = `name`
-- `key=value` → string attr
-- `key="quoted value"` → string attr (quotes stripped)
-- bare `flag` → `true` bool attr
-
-Fields: `name`, `text`, `attrs`.
-
----
-
-### `footnote_ref`
-
-```markdown
-See the appendix[^1].
-```
-
-```json
-{ "t": "footnote_ref", "label": "1" }
-```
-
----
-
-### `task_marker`
-
-Emitted as the first inline child of a task-list item paragraph.
-
-```markdown
-- [x] done
-- [ ] todo
-```
-
-```json
-{ "t": "task_marker", "checked": true }
-{ "t": "task_marker", "checked": false }
-```
-
-
-
----
-
-### `hard_break`
-
-Two trailing spaces or a backslash before a newline.
-
-```markdown
-line one\
-line two
-```
-
-```json
-{ "t": "hard_break" }
-```
-
----
-
-### `raw_html`
-
-An inline HTML tag not interpretable as a block.
-
-```markdown
-Text with <em>inline HTML</em> tag.
-```
-
-```json
-{ "t": "raw_html", "html": "<em>" }
-```
-
----
-
-## SiteAsset wire format
-
-The `SiteAsset` produced by `parse_document()` and serialised to `note.json`:
-
-```json
-{
-  "schema": { "major": 1, "minor": 2 },
-  "meta": {
-    "title": "RFSoC Mixer Design Notes",
-    "category": "hardware",
-    "tags": ["rfsoc", "dsp"],
-    "date": "2026-05-30",
-    "draft": false
-  },
-  "ast": [ ... block nodes ... ]
-}
-```
-
-- `schema` — object with `major` and `minor` integer fields. Current: **1.2**.
-- `meta` — `null` if no frontmatter; otherwise the YAML document deserialised into a JSON value tree.
-- `ast` — array of block nodes as described in this document.
-
-Renderers should guard on `schema`:
-
-```js
-if (site.schema.major !== 1) throw new Error(`Unsupported AST schema ${site.schema.major}`);
-```
+- **Soft line breaks:** Represented as `\n` inside `text` nodes rather than a separate `soft_break` node.
+- **Wikilinks (`Compat`):**
+  - `[[Target Page|Custom Label]]` emits a `link` node with `"href": "Target Page"`, `"title": ""`, `"attrs": { "wikilink": true }`, and `"children": [{ "t": "text", "text": "Custom Label" }]`.
+  - `![[diagram.png]]` emits an `image` node with `"src": "diagram.png"` and `"attrs": { "wikilink": true }`.
+  - Running `normalize_asset` strips `"wikilink": true` (and removes `"attrs"` if empty), turning them into canonical links/images.
+- **Autolinks:** `<https://example.com>` and GFM extended autolinks (`www.example.com`, `https://...`, `user@example.com`) emit standard `link` nodes (`mailto:` prefixed for email addresses).
+- **`widget`:** Resolves during bracket matching alongside links/images (before emphasis), so `:[a *b*]{badge}` parses `*b*` inside `widget.children` and `*outer :[inner*]{kbd} end*` keeps `inner*` inside the widget without breaking outer emphasis.

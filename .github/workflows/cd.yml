@@ -18,6 +18,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Dev-dependency `markplus-spec-tests` is a path dependency on a sibling
+      # checkout (Cargo resolves it for every command, also build and publish).
+      - name: Checkout markplus-spec-tests
+        run: git clone --depth 1 https://github.com/PurnenduK90/markplus-spec-tests.git ../markplus-spec-tests
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

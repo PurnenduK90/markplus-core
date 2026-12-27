@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0]
+
+Parsing, the AST and part of the Rust API changed. If you read the AST, start with `schema/CHANGELOG.md`.
+
+### Added
+- **AST schema v2.0** (`schema/markplus-ast.v2.0.schema.json`):
+  - The same typed attributes (`id`, `classes`, `attrs` with numbers, booleans, strings and lists of strings) on `heading`, `fenced`, `directive`, `widget`, `link` and `image`.
+  - `widget` nodes have inline `children`, so `:[**rich**]{tooltip ...}` works.
+  - `range` is the exact UTF-8 byte span `[start, end]` in the source, on block and inline nodes.
+  - Slots for plugin results: `plugin_data` on `SiteAsset`, and `data` on `fenced`, `directive` and `widget`.
+- **Raw directives**: `:::mermaid`, `:::wavedrom` and any `:::name {raw}` keep their body as written, in a `fenced` node.
+- **Wikilinks**: `[[Page]]` is a link.
+- **Diagnostics and strict mode**: `parse_document_with_diagnostics`, `parse_document_with_mode` and the same for `parse_body` report problems as `Diagnostic` values. `ParseMode::Canonical` reports legacy syntax; `ParseMode::Compat` is the default.
+- **Conversion to MarkPlus syntax**: `convert_document` and `normalize_asset` rewrite existing Markdown, and `to_canonical_markdown` writes an AST back as Markdown.
+  - Rewritten: GFM alerts, wikilinks, indented code, and ```` ```mermaid ```` and ```` ```wavedrom ```` fences.
+  - Rewritten HTML: `<b>`, `<u>`, `<code>`, `<a href>`, `<img>`, `<br>`, `<h1>`–`<h6>`, plain `<p>` and `<div>`, aligned blocks and `<center>`, `<details>`, `<video>`, and YouTube or Vimeo `<iframe>`, also around Markdown.
+  - `NormalizeOptions { wikilink_ext }` with `normalize_asset_with` and `convert_document_with` sets the extension given to wikilink pages (default `.md`; `""` for none).
+- **Core plugins**: `CorePlugin`, `CorePluginRegistry` and `parse_document_with` change the AST after parsing. A plugin that fails leaves the document as it was.
+- **WebAssembly**: `get_canonical_markdown`, `get_canonical_with_diagnostics_json` and `get_document_with_diagnostics_json`. `validate_asset_json_str`, `validate_asset_json_value` and `parse_json_data_to_ast` can be used on `wasm32`.
+- `parse_csv_to_table_ast_str` and `validate_asset_json_value`.
+- `docs/developer-guide.md`, and new versions of `docs/usage.md` and `docs/ast-reference.md`.
+
+### Changed
+- The parser is our own and takes linear time. It replaces `pulldown-cmark`, and limits nesting to 48 levels, so a hostile document cannot overflow the stack.
+- `CompileError` has a new variant, `Plugin(PluginError)`. A `match` on it needs another arm.
+- Frontmatter:
+  - Also read: a block list at its key's own indent (`tags:` then `- a`), the empty map `{}`, and block scalars (`|` and `>`).
+  - Nesting is limited to 48 levels, and errors in nested blocks are reported instead of dropping the block.
+- Minimum supported Rust version declared: 1.88.
+
+### Fixed
+- `^sup^` and `~sub~` work inside a word: `H~2~O`, `2^10^`, `x^2^`.
+- A lone quote character in frontmatter no longer panics.
+
+### Removed
+- The public modules `ast`, `config`, `event_filter` and `yaml`. To parse a document, use the functions at the crate root; `yaml::parse_yaml_str` and `yaml::read_yaml_file` have no replacement.
+- The `pulldown-cmark` dependency; only the tests still use it, for comparison.
+
 ## [1.2.0] - 2026-07-16
 
 ### Added
@@ -56,8 +94,3 @@ This release marks the transition of the project into a production-ready, highly
 - **Full ARM64 Cross-Compilation**: `markplus-core` now officially provides highly-optimized, native binaries for Apple Silicon (M1/M2/M3), Windows on ARM (Snapdragon), and Linux ARM (AWS Graviton)!
 - **Automated CI/CD**: Fully automated release pipeline via GitHub Actions. OIDC-secured automated publishing straight to Crates.io on tag pushes.
 - **Codecov Integration**: Integrated Codecov coverage reporting into the CI pipeline to maintain rigorous validation standards moving forward.
-
-### Downloads
-Pre-compiled binaries are attached below for all major platforms and architectures:
-
-To use the Native binaries, simply download the file matching your OS and architecture, rename it to `mpc`, ensure it is executable, and run `mpc --help`.

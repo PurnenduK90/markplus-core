@@ -43,6 +43,15 @@ impl Default for CsvReadOptions {
 /// - If `header` is true and no `header_line` given, the first record at or
 ///   after `start_line` is used as header and excluded from `rows`.
 pub fn parse_csv_to_table_ast_str(csv_text: &str, opts: &CsvReadOptions) -> Result<Value, String> {
+    if opts.start_line == 0 {
+        return Err("start_line must be >= 1".into());
+    }
+    if let Some((col_start, col_end)) = opts.col_range
+        && (col_start == 0 || col_end < col_start)
+    {
+        return Err("invalid col_range".into());
+    }
+
     let mut rdr = csv::ReaderBuilder::new()
         .has_headers(false)
         .delimiter(opts.delimiter)
@@ -59,9 +68,6 @@ pub fn parse_csv_to_table_ast_str(csv_text: &str, opts: &CsvReadOptions) -> Resu
 
     // rows_vec index 0 corresponds to file line 1
     let total_lines = rows_vec.len();
-    if opts.start_line == 0 {
-        return Err("start_line must be >= 1".into());
-    }
     let mut effective_rows: Vec<Vec<String>> = Vec::new();
     for (i, row) in rows_vec.into_iter().enumerate() {
         let lineno = i + 1;
@@ -82,21 +88,17 @@ pub fn parse_csv_to_table_ast_str(csv_text: &str, opts: &CsvReadOptions) -> Resu
 
     if opts.header {
         // find header line relative to file
-        let header_lineno = if let Some(h) = opts.header_line {
-            h
-        } else {
-            opts.start_line
-        };
+        let header_lineno = opts.header_line.unwrap_or(opts.start_line);
         let idx = header_lineno.saturating_sub(opts.start_line);
         if header_lineno < opts.start_line || header_lineno > total_lines {
             return Err("header_line out of range".into());
         }
         // effective_rows index for header
-        let header_row = &effective_rows
+        let header_row = effective_rows
             .get(idx)
             .ok_or_else(|| "header_line not available after start_line".to_string())?;
         // build headers
-        for cell in header_row.iter() {
+        for cell in header_row {
             headers.push(json!({ "t": "_cell", "children": [{ "t": "text", "text": cell }] }));
         }
         // body rows are everything in effective_rows except at position idx
@@ -112,7 +114,7 @@ pub fn parse_csv_to_table_ast_str(csv_text: &str, opts: &CsvReadOptions) -> Resu
         }
     } else {
         // no header; all effective_rows become body rows
-        for row in effective_rows.into_iter() {
+        for row in effective_rows {
             body_rows.push(
                 row.into_iter()
                     .map(|c| json!({ "t": "_cell", "children": [{ "t": "text", "text": c }] }))
@@ -121,71 +123,76 @@ pub fn parse_csv_to_table_ast_str(csv_text: &str, opts: &CsvReadOptions) -> Resu
         }
     }
 
-    // Apply column slicing if requested. First determine max columns
-    let mut maxcols = 0usize;
-    for r in body_rows.iter() {
-        if r.len() > maxcols {
-            maxcols = r.len();
-        }
-    }
-    if headers.len() > maxcols {
-        maxcols = headers.len();
+    // Determine max columns present in the source records
+    let mut maxcols = headers.len();
+    for r in &body_rows {
+        maxcols = maxcols.max(r.len());
     }
 
-    // Build align array default "none"
-    let mut align = vec![];
-    for _ in 0..maxcols {
-        align.push(json!("none"));
+    if maxcols == 0 {
+        return Ok(json!({
+            "t": "table",
+            "align": [],
+            "headers": [],
+            "rows": []
+        }));
     }
 
-    // Apply col_range slicing
+    // Apply col_range slicing, clamping col_end to maxcols so unbounded upper bounds cannot OOM
     let col_start = opts.col_range.map(|(a, _)| a).unwrap_or(1);
-    let col_end = opts.col_range.map(|(_, b)| b).unwrap_or(maxcols);
-    if col_start == 0 || col_end < col_start {
-        return Err("invalid col_range".into());
-    }
+    let col_end = opts
+        .col_range
+        .map(|(_, b)| b.min(maxcols))
+        .unwrap_or(maxcols);
+    let sliced_width = if col_start > col_end {
+        0
+    } else {
+        col_end - col_start + 1
+    };
+
+    let align = vec![json!("none"); sliced_width];
 
     // Slice headers
     let sliced_headers: Vec<Value> = if headers.is_empty() {
         vec![]
     } else {
-        let mut out = Vec::new();
-        for (i, h) in headers.into_iter().enumerate() {
-            let colno = i + 1;
-            if colno < col_start || colno > col_end {
-                continue;
-            }
-            out.push(h);
+        let mut out: Vec<Value> = headers
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let colno = i + 1;
+                (colno >= col_start && colno <= col_end).then_some(h)
+            })
+            .collect();
+        while out.len() < sliced_width {
+            out.push(json!({ "t": "_cell", "children": [{ "t": "text", "text": "" }] }));
         }
         out
     };
 
     // Slice rows
-    let mut sliced_rows: Vec<Value> = Vec::new();
-    for row in body_rows.into_iter() {
-        let mut out_row: Vec<Value> = Vec::new();
-        for (i, cell) in row.into_iter().enumerate() {
-            let colno = i + 1;
-            if colno < col_start || colno > col_end {
-                continue;
-            }
-            out_row.push(cell);
-        }
-        // pad to keep rectangular shape
-        for _ in out_row.len()..(col_end - col_start + 1) {
+    let mut sliced_rows: Vec<Value> = Vec::with_capacity(body_rows.len());
+    for row in body_rows {
+        let mut out_row: Vec<Value> = row
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, cell)| {
+                let colno = i + 1;
+                (colno >= col_start && colno <= col_end).then_some(cell)
+            })
+            .collect();
+        while out_row.len() < sliced_width {
             out_row.push(json!({ "t": "_cell", "children": [{ "t": "text", "text": "" }] }));
         }
         sliced_rows.push(Value::Array(out_row));
     }
 
-    let tbl = json!({
+    Ok(json!({
         "t": "table",
         "align": Value::Array(align),
         "headers": Value::Array(sliced_headers),
         "rows": Value::Array(sliced_rows)
-    });
-
-    Ok(tbl)
+    }))
 }
 
 /// Read a CSV file and produce a `table` AST node.
@@ -216,13 +223,35 @@ mod tests {
     #[test]
     fn csv_with_header_and_slice_cols() {
         let csv = "Name,Value,Unit\nGain,12,dB\nLoss,3,dB\n";
-        let mut opts = CsvReadOptions::default();
-        opts.header = true;
-        opts.col_range = Some((2, 3));
+        let opts = CsvReadOptions {
+            header: true,
+            col_range: Some((2, 3)),
+            ..Default::default()
+        };
         let v = parse_csv_to_table_ast_str(csv, &opts).expect("parse failed");
+        assert_eq!(v["align"].as_array().unwrap().len(), 2);
         assert_eq!(v["headers"].as_array().unwrap().len(), 2);
         let rows = v["rows"].as_array().unwrap();
         assert_eq!(rows[0].as_array().unwrap()[0]["children"][0]["text"], "12");
+    }
+
+    #[test]
+    fn empty_csv_and_oversized_col_end_are_safe() {
+        let empty = parse_csv_to_table_ast_str("", &CsvReadOptions::default()).unwrap();
+        assert_eq!(empty["align"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["rows"].as_array().unwrap().len(), 0);
+
+        let capped = parse_csv_to_table_ast_str(
+            "a,b\n1,2\n",
+            &CsvReadOptions {
+                header: true,
+                col_range: Some((1, usize::MAX)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(capped["align"].as_array().unwrap().len(), 2);
+        assert_eq!(capped["headers"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -247,8 +276,10 @@ mod tests {
     #[test]
     fn start_line_zero_errors() {
         let csv = "a,b\n1,2\n";
-        let mut opts = CsvReadOptions::default();
-        opts.start_line = 0;
+        let opts = CsvReadOptions {
+            start_line: 0,
+            ..Default::default()
+        };
         let res = parse_csv_to_table_ast_str(csv, &opts);
         assert!(res.is_err());
         assert!(res.err().unwrap().contains("start_line must be >= 1"));
@@ -257,9 +288,11 @@ mod tests {
     #[test]
     fn header_line_out_of_range_errors() {
         let csv = "a,b\n1,2\n";
-        let mut opts = CsvReadOptions::default();
-        opts.header = true;
-        opts.header_line = Some(10);
+        let opts = CsvReadOptions {
+            header: true,
+            header_line: Some(10),
+            ..Default::default()
+        };
         let res = parse_csv_to_table_ast_str(csv, &opts);
         assert!(res.is_err());
         assert!(res.err().unwrap().contains("header_line out of range"));
@@ -268,10 +301,12 @@ mod tests {
     #[test]
     fn header_line_not_available_after_start_errors() {
         let csv = "h1,h2\na,1\nb,2\n";
-        let mut opts = CsvReadOptions::default();
-        opts.header = true;
-        opts.start_line = 2; // skips header
-        opts.header_line = Some(1);
+        let opts = CsvReadOptions {
+            header: true,
+            start_line: 2, // skips header
+            header_line: Some(1),
+            ..Default::default()
+        };
         let res = parse_csv_to_table_ast_str(csv, &opts);
         assert!(res.is_err());
         // parser returns "header_line out of range" in this scenario
@@ -281,8 +316,10 @@ mod tests {
     #[test]
     fn invalid_col_range_errors() {
         let csv = "a,b\n1,2\n";
-        let mut opts = CsvReadOptions::default();
-        opts.col_range = Some((2, 1));
+        let opts = CsvReadOptions {
+            col_range: Some((2, 1)),
+            ..Default::default()
+        };
         let res = parse_csv_to_table_ast_str(csv, &opts);
         assert!(res.is_err());
         assert!(res.err().unwrap().contains("invalid col_range"));
@@ -291,8 +328,10 @@ mod tests {
     #[test]
     fn row_range_filters_rows() {
         let csv = "a,b,c\n1,2,3\n4,5,6\n7,8,9\n";
-        let mut opts = CsvReadOptions::default();
-        opts.row_range = Some((2, 3)); // include only lines 2 and 3
+        let opts = CsvReadOptions {
+            row_range: Some((2, 3)), // include only lines 2 and 3
+            ..Default::default()
+        };
         let v = parse_csv_to_table_ast_str(csv, &opts).expect("parse failed");
         let rows = v["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
@@ -302,8 +341,10 @@ mod tests {
     #[test]
     fn padding_short_rows_produces_empty_cells() {
         let csv = "a,b,c\n1,2\n3,4,5\n";
-        let mut opts = CsvReadOptions::default();
-        opts.row_range = None;
+        let opts = CsvReadOptions {
+            row_range: None,
+            ..Default::default()
+        };
         // flexible parser allows uneven records; padding logic will pad shorter rows
         let v = parse_csv_to_table_ast_str(csv, &opts).expect("parse failed");
         let rows = v["rows"].as_array().unwrap();
@@ -316,8 +357,10 @@ mod tests {
     #[test]
     fn custom_delimiter_parses_semicolon() {
         let csv = "a;b;c\n1;2;3\n";
-        let mut opts = CsvReadOptions::default();
-        opts.delimiter = b';';
+        let opts = CsvReadOptions {
+            delimiter: b';',
+            ..Default::default()
+        };
         let v = parse_csv_to_table_ast_str(csv, &opts).expect("parse failed");
         let rows = v["rows"].as_array().unwrap();
         // first row is header-like row when header=false

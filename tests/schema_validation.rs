@@ -13,7 +13,7 @@
 //    limitations under the License.
 
 //! Integration tests: parse every `.md` file in `tests/samples/` and validate
-//! the resulting [`SiteAsset`] JSON against `schema/markplus-ast.v1.schema.json`.
+//! the resulting [`SiteAsset`] JSON against `schema/markplus-ast.v2.0.schema.json`.
 //!
 //! These tests act as a contract check — if any sample produces an AST node
 //! that does not conform to the published schema, this test fails, ensuring
@@ -25,11 +25,11 @@ use std::path::Path;
 use markplus_core::parse_document;
 use serde_json::Value;
 
-/// Load and compile the v1.2 schema once for all tests in this file.
+/// Load and compile the v2.0 schema once for all tests in this file.
 fn load_schema() -> Value {
     let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("schema")
-        .join("markplus-ast.v1.2.schema.json");
+        .join("markplus-ast.v2.0.schema.json");
     let raw = fs::read_to_string(&schema_path)
         .unwrap_or_else(|e| panic!("Cannot read schema at {:?}: {}", schema_path, e));
     serde_json::from_str(&raw).unwrap_or_else(|e| panic!("Schema is not valid JSON: {}", e))
@@ -149,8 +149,8 @@ fn sample_frontmatter_types_validates() {
 // Full-feature synthetic document
 // ---------------------------------------------------------------------------
 
-/// Validate a single document that exercises every supported node type,
-/// ensuring complete coverage of the schema in one test.
+/// Validate a single document that exercises every supported AST v2.0 node type
+/// and attribute syntax, ensuring complete contract coverage in one test.
 #[test]
 fn full_feature_document_validates() {
     let schema = load_schema();
@@ -159,18 +159,25 @@ fn full_feature_document_validates() {
 title: Schema Coverage
 tags: [test]
 ---
-# Heading 1 { #h1 .class }
+# Heading 1 { #h1 .class flag }
 
 ## Heading 2
 
 Plain paragraph with **strong**, *em*, ~~del~~, ^sup^, ~sub~, `code`, $math$.
 
 > [!NOTE]
-> GFM alert with a [link](url){class=doc}.
+> GFM alert with a [link](url){#lnk .doc tooltip="a } b"}.
+>
+> :::callout kind="note"
+> Directive inside blockquote.
+> :::
 
 > Regular blockquote.
 
 - Tight list item one
+- :::note
+  Directive inside list item.
+  :::
 - Tight item two
   - Nested item
 
@@ -182,8 +189,8 @@ Plain paragraph with **strong**, *em*, ~~del~~, ^sup^, ~sub~, `code`, $math$.
 | a    |   b    |     c |
 | **x** | y | z |
 
-```python execute=true
-print("hello")
+```rust{linenos #c1 highlight=[1, 3]}
+fn main() { println!("hello"); }
 ```
 
 ```mermaid theme=dark
@@ -194,18 +201,18 @@ graph TD; A --> B
 Directive body with a paragraph.
 :::
 
-:::tabs
-:::tab title=One
+:::tabs{#main .wide}
+:::tab title="One"
 First tab.
 :::
-:::tab title=Two
+:::tab title="Two"
 Second tab.
 :::
 :::/tabs
 
-![img](src.png){width=100}
+![img](src.png){width=100 .responsive}
 
-Some :[widget]{tooltip text="hi"} inline.
+Some :[**bold** widget]{badge #b1 .pill text="hi"} inline.
 
 [^1]: Footnote definition body.
 
@@ -231,18 +238,18 @@ $$
 // Schema-level invariant tests
 // ---------------------------------------------------------------------------
 
-/// Schema version in `SiteAsset` must be { major: 1, minor: 2 }.
+/// Schema version in `SiteAsset` must be { major: 2, minor: 0 }.
 #[test]
-fn site_asset_schema_field_is_1_2() {
+fn site_asset_schema_field_is_2_0() {
     let asset = parse_document("# Hi").unwrap();
     let value: Value = serde_json::from_str(&asset.to_json().unwrap()).unwrap();
     assert_eq!(
-        value["schema"]["major"], 1,
-        "schema major field must equal 1"
+        value["schema"]["major"], 2,
+        "schema major field must equal 2"
     );
     assert_eq!(
-        value["schema"]["minor"], 2,
-        "schema minor field must equal 2"
+        value["schema"]["minor"], 0,
+        "schema minor field must equal 0"
     );
 }
 
