@@ -24,7 +24,7 @@ A universal, high-performance Markdown → AST (`v2.0`) compiler written in Rust
 | **Post-parse `CorePlugin`s** | Pure, atomic Stage 2 AST enrichment (`plugin_data` and `data` slots on `fenced`, `directive`, `widget`) |
 | **Data & Media Helpers** | Parse `.json` and `.csv` into `table`/`definition_list` AST nodes; wrap source code (46 languages) and Mermaid (`.mmd`) into `fenced` AST nodes |
 | **Unified attributes** | Consistent `{ #id .class key=val }` across headings, fenced blocks, directives, widgets, links, and images |
-| **Container directives & widgets** | Recursive `:::name` / `::::name` container blocks and `:[**rich**]{tooltip text="..."}` inline widgets |
+| **Container directives & widgets** | Recursive `:::name` … `:::/name` container blocks and `:[**rich**]{tooltip text="..."}` inline widgets |
 
 ---
 
@@ -145,9 +145,9 @@ const canonical = get_canonical_markdown(rawMarkdown);
 
 ## Documentation
 
-- [`docs/usage.md`](docs/usage.md) — User guide (Rust API, `ParseMode`, diagnostics, plugins, data helpers, and WASM)
-- [`docs/ast-reference.md`](docs/ast-reference.md) — Complete 31-node MarkPlus AST `v2.0` reference
-- [`docs/parsing-spec.md`](docs/parsing-spec.md) — Normative syntax → AST mapping, limits, Compat → Canonical conversion, and every intentional difference from CommonMark
-- [`docs/developer-guide.md`](docs/developer-guide.md) — Internal compiler pipeline, invariants, `CorePlugin` authoring, and test suites
-- [`schema/markplus-ast.v2.0.schema.json`](schema/markplus-ast.v2.0.schema.json) — Formal JSON Schema 2020-12 contract
-- [`schema/CHANGELOG.md`](schema/CHANGELOG.md) — Schema versioning history and breaking-change policy
+- [`docs/usage.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/usage.md) — User guide (Rust API, `ParseMode`, diagnostics, plugins, data helpers, and WASM)
+- [`docs/ast-reference.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/ast-reference.md) — Complete 31-node MarkPlus AST `v2.0` reference
+- [`docs/parsing-spec.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/parsing-spec.md) — Normative syntax → AST mapping, limits, Compat → Canonical conversion, and every intentional difference from CommonMark
+- [`docs/developer-guide.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/developer-guide.md) — Internal compiler pipeline, invariants, `CorePlugin` authoring, and test suites
+- [`schema/markplus-ast.v2.0.schema.json`](https://github.com/PurnenduK90/markplus-core/blob/main/schema/markplus-ast.v2.0.schema.json) — Formal JSON Schema 2020-12 contract
+- [`schema/CHANGELOG.md`](https://github.com/PurnenduK90/markplus-core/blob/main/schema/CHANGELOG.md) — Schema versioning history and breaking-change policy

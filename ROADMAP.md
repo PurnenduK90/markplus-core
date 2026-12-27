@@ -34,9 +34,9 @@ This document reflects the state of `markplus-core` as of **`v2.0.0`** (native $
 
 ## 3. Language, Frontmatter & Data Ingestion
 
-### 3.1 Open Specification Refinements (`docs/parsing-spec.md`)
-- Finalize the nested colon-count closer rule (`::::outer` enclosing unclosed `:::inner` closed by `::::`).
-- Decide whether GFM extended autolinks (`www.`, bare emails) remain unconditionally active or configurable while preserving deterministic defaults.
+### 3.1 Settled Specification Questions (`docs/parsing-spec.md`)
+- A closer closes only the innermost open directive (§4.4).
+- GFM extended autolinks (`www.`, bare URLs and emails) are always on.
 
 ### 3.2 YAML Frontmatter & Structured Data Expansion
 - **Current State:** `src/yaml.rs` is a lightweight, WASM-safe frontmatter parser supporting nested block mappings, block/flow lists (including lists at their key's indent), block scalars (`|`, `>` with chomping), comments, escaped strings, booleans, numbers, and `null` (`MAX_YAML_DEPTH = 48`).

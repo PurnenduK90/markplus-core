@@ -286,14 +286,14 @@ Supported on **headings** (ATX & Setext), **fenced blocks**, **container directi
 
 ### Container Directives
 ```markdown
-::::columns {#grid .two-col cols=2}
+:::columns {#grid .two-col cols=2}
 :::col
 Left column with **rich blocks**.
 :::
 :::col
 Right column.
 :::
-::::
+:::/columns
 ```
 
 ### Inline Widgets

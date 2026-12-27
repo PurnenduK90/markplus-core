@@ -18,7 +18,7 @@ Every MarkPlus document compiles to a `SiteAsset` JSON payload conforming to [`s
   },
   "ast": [ /* BlockNode[] */ ],
   "plugin_data": {
-    "toc": [{ "level": 1, "text": "Intro", "id": "intro" }]
+    "toc": [{ "level": 1, "text": "Intro", "slug": "intro" }]
   }
 }
 ```

@@ -163,6 +163,21 @@ fn inline_html_pairs_become_markplus_nodes() {
 }
 
 #[test]
+fn nested_directives_close_by_name() {
+    let want = ":::tabs\n:::tab {title=A}\na\n:::\n\n:::tab {title=B}\n:::mermaid\nx\n:::\n:::/tab\n:::/tabs\n\nafter\n";
+    for md in [
+        want,
+        "::::::tabs\n:::tab {title=A}\na\n:::\n::::tab {title=B}\n:::mermaid\nx\n:::\n::::\n::::::\nafter\n",
+        ":::tabs\n:::tab {title=A}\na\n:::/tab\n:::tab {title=B}\n:::mermaid\nx\n:::/mermaid\n:::\n:::\nafter\n",
+    ] {
+        assert_eq!(convert_document(md).unwrap().0, want, "{md:?}");
+    }
+    // Directives inside a list item count; closing lines in text are escaped.
+    let md = ":::note\n- a\n\n  :::tip\n  \\:::/note\n  :::\n:::/note\n";
+    assert_eq!(convert_document(md).unwrap().0, md);
+}
+
+#[test]
 fn html_elements_become_markplus() {
     for (html, want) in [
         // Collapsible sections, on one line or around Markdown.
@@ -176,7 +191,7 @@ fn html_elements_become_markplus() {
         ),
         (
             "<details><summary>A</summary>\n\n<details><summary>B</summary>\n\nx\n\n</details>\n\n</details>\n",
-            "::::callout {kind=note open=false title=A}\n:::callout {kind=note open=false title=B}\nx\n:::\n::::\n",
+            ":::callout {kind=note open=false title=A}\n:::callout {kind=note open=false title=B}\nx\n:::\n:::/callout\n",
         ),
         // Inline elements.
         ("a <u>b *c*</u>\n", "a :[b *c*]{u}\n"),

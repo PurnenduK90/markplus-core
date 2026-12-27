@@ -132,7 +132,7 @@ Inside `{ ... }`, tokens are separated by whitespace or commas (respecting `'...
 - **Syntax:**
   - Opening: three or more colons then a name — `:::name`, `:::name { #id .cls k=v }` or `:::name k=v` (indent `< 4`, not inside a `fenced` or HTML block). The name starts with a letter or `_` and uses letters, digits, `-`, `_`; otherwise the line is text (`directive.invalid_name`).
   - Closing: `:::` or `:::/name`, with **at least as many colons as the opener** (like a closing code fence). A closer only closes the innermost open directive, and only at that directive's own level: after the same container prefixes, indented `< 4`. `> :::`, `- :::` or `    :::` inside the directive is text. `:::/other` does not close `name` (`directive.mismatched_close`); a closer that closes nothing is text (`directive.stray_close`).
-  - So `::::outer` / `:::inner` / `:::` / `::::` closes `inner`, then `outer`; a `::::` line while `:::inner` is innermost closes `inner`.
+  - So `:::outer` / `:::inner` / `:::/inner` / `:::/outer` closes `inner`, then `outer`, and so does `:::outer` / `:::inner` / `:::` / `:::`. More colons are allowed but never needed for nesting. One closer never closes two directives: a `::::` line while `:::inner` is innermost closes only `inner`.
   - May appear at root, nested inside other directives (64 levels), or inside blockquotes, list items, definition bodies and footnote definitions.
 - **Raw directives:** `:::mermaid`, `:::wavedrom` and any `:::name {raw}` hold another language. Their body is not parsed: it is kept verbatim in a `fenced` node (§4.3), with the same `name`, attributes and `raw` as a code fence of that name. The names are fixed here, so parsing does not depend on installed plugins. The closer must have at least as many colons as the opener, so a body line of only `:::` needs a `::::` opener.
 - **Rule:** Any other directive body is **always** parsed as MarkPlus blocks into `children: BlockNode[]` (empty `[]` if blank). An unclosed directive is not a directive: its opener line becomes text and the document is parsed again without it (`directive.unclosed`). Code and HTML blocks inside a directive keep `:::` lines verbatim.
@@ -272,7 +272,7 @@ The pass first applies the §1.5 depth cap, and it is idempotent. New nodes take
 - ATX headings (setext only for a heading that spans lines), `-` bullets and `1.` numbering (`*` / `)` for a list right after another);
 - backtick fences long enough for their content, `*` emphasis (`_` where nesting or adjacency needs it), `---` breaks;
 - `{…}` attributes, quoted only when needed;
-- directives with more colons than any directive inside them;
+- directives with three colons, closed by `:::/name` when another directive is inside them and by `:::` otherwise (raw directives use more colons when their body has a line starting with `:::`);
 - `<…>` for links that are autolinks.
 
 Text is backslash-escaped wherever a character could start syntax, and whitespace or line breaks the parser would trim are written as entities (`&#32;`, `&#10;`). An escape also splits a would-be GFM extended autolink (`www\.`, `http\://`, `\@`).

@@ -290,12 +290,8 @@ fn block(node: &Value, depth: usize) -> Vec<String> {
                 .collect()
         }
         "directive" => {
-            let colons = ":".repeat(3 + directive_depth(arr(node, "children"), depth));
-            let mut lines = vec![format!(
-                "{colons}{}{}",
-                str_of(node, "name"),
-                attrs_block(node)
-            )];
+            let name = str_of(node, "name");
+            let mut lines = vec![format!(":::{name}{}", attrs_block(node))];
             let children = arr(node, "children");
             lines.extend(body(children, false, depth + 1));
             // An HTML block (types 6–7) ends only at a blank line; without
@@ -303,7 +299,12 @@ fn block(node: &Value, depth: usize) -> Vec<String> {
             if children.last().is_some_and(|c| t(c) == "html_block") {
                 lines.push(String::new());
             }
-            lines.push(colons);
+            // Named when there are other closers to tell it apart from.
+            lines.push(if has_directive(children, depth) {
+                format!(":::/{name}")
+            } else {
+                ":::".into()
+            });
             lines
         }
         "footnote_def" => {
@@ -325,21 +326,15 @@ fn block(node: &Value, depth: usize) -> Vec<String> {
     }
 }
 
-/// Levels of directives nested inside `nodes`, so an enclosing directive can
-/// use more colons than any inner one.
-fn directive_depth(nodes: &[Value], depth: usize) -> usize {
-    if depth > MAX_DEPTH {
-        return 0;
-    }
-    let mut best = 0;
-    for n in nodes {
-        let own = usize::from(t(n) == "directive" || (t(n) == "fenced" && is_raw(n)));
-        for key in ["children", "items"] {
-            best = best.max(own + directive_depth(arr(n, key), depth + 1));
-        }
-        best = best.max(own);
-    }
-    best
+/// Whether a directive (or raw directive) is nested anywhere inside `nodes`.
+fn has_directive(nodes: &[Value], depth: usize) -> bool {
+    depth <= MAX_DEPTH
+        && nodes.iter().any(|n| {
+            t(n) == "directive"
+                || (t(n) == "fenced" && is_raw(n))
+                || has_directive(arr(n, "children"), depth + 1)
+                || has_directive(arr(n, "items"), depth + 1)
+        })
 }
 
 fn heading(node: &Value, depth: usize) -> Vec<String> {
