@@ -5,53 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0]
+
+Parsing, the AST and part of the Rust API changed. If you read the AST, start with `schema/CHANGELOG.md`.
 
 ### Added
-- Raw directives: `:::mermaid`, `:::wavedrom` and any `:::name {raw}` keep their body as written, in a `fenced` node. `convert_document` writes ```` ```mermaid ```` and ```` ```wavedrom ```` fences this way, and `ParseMode::Canonical` reports them as `canonical.plugin_fence`.
-- `normalize_asset` / `convert_document` translate more HTML: `<u>`, `<code>`, `<a href>`, `<img>`, `<h1>`–`<h6>`, plain `<p>` and `<div>`, aligned blocks and `<center>` (`:::align`), `<details>` (`:::callout`), and `<video>` and YouTube or Vimeo `<iframe>` (`:::video`), also around Markdown.
+- **AST schema v2.0** (`schema/markplus-ast.v2.0.schema.json`):
+  - The same typed attributes (`id`, `classes`, `attrs` with numbers, booleans, strings and lists of strings) on `heading`, `fenced`, `directive`, `widget`, `link` and `image`.
+  - `widget` nodes have inline `children`, so `:[**rich**]{tooltip ...}` works.
+  - `range` is the exact UTF-8 byte span `[start, end]` in the source, on block and inline nodes.
+  - Slots for plugin results: `plugin_data` on `SiteAsset`, and `data` on `fenced`, `directive` and `widget`.
+- **Raw directives**: `:::mermaid`, `:::wavedrom` and any `:::name {raw}` keep their body as written, in a `fenced` node.
+- **Wikilinks**: `[[Page]]` is a link.
+- **Diagnostics and strict mode**: `parse_document_with_diagnostics`, `parse_document_with_mode` and the same for `parse_body` report problems as `Diagnostic` values. `ParseMode::Canonical` reports legacy syntax; `ParseMode::Compat` is the default.
+- **Conversion to MarkPlus syntax**: `convert_document` and `normalize_asset` rewrite existing Markdown, and `to_canonical_markdown` writes an AST back as Markdown.
+  - Rewritten: GFM alerts, wikilinks, indented code, and ```` ```mermaid ```` and ```` ```wavedrom ```` fences.
+  - Rewritten HTML: `<b>`, `<u>`, `<code>`, `<a href>`, `<img>`, `<br>`, `<h1>`–`<h6>`, plain `<p>` and `<div>`, aligned blocks and `<center>`, `<details>`, `<video>`, and YouTube or Vimeo `<iframe>`, also around Markdown.
+  - `NormalizeOptions { wikilink_ext }` with `normalize_asset_with` and `convert_document_with` sets the extension given to wikilink pages (default `.md`; `""` for none).
+- **Core plugins**: `CorePlugin`, `CorePluginRegistry` and `parse_document_with` change the AST after parsing. A plugin that fails leaves the document as it was.
+- **WebAssembly**: `get_canonical_markdown`, `get_canonical_with_diagnostics_json` and `get_document_with_diagnostics_json`. `validate_asset_json_str`, `validate_asset_json_value` and `parse_json_data_to_ast` can be used on `wasm32`.
+- `parse_csv_to_table_ast_str` and `validate_asset_json_value`.
+- `docs/developer-guide.md`, and new versions of `docs/usage.md` and `docs/ast-reference.md`.
 
 ### Changed
-- `convert_document` closes a directive that contains another one by name (`:::/tabs`) instead of adding colons (`::::tabs` … `::::`). Both forms parse as before.
+- The parser is our own and takes linear time. It replaces `pulldown-cmark`, and limits nesting to 48 levels, so a hostile document cannot overflow the stack.
+- `CompileError` has a new variant, `Plugin(PluginError)`. A `match` on it needs another arm.
+- Frontmatter:
+  - Also read: a block list at its key's own indent (`tags:` then `- a`), the empty map `{}`, and block scalars (`|` and `>`).
+  - Nesting is limited to 48 levels, and errors in nested blocks are reported instead of dropping the block.
+- Minimum supported Rust version declared: 1.88.
 
 ### Fixed
-- `convert_document` no longer loses a `<br>` in a table cell or heading: it becomes `:[]{br}`.
-- `<br>` at the end of a line or block, and `<b> x </b>` with inner spaces, convert to working Markdown.
-- `convert_document` no longer overflows the stack on thousands of nested HTML tags, and pairs tags in linear time.
-- `^sup^` and `~sub~` now work inside a word (`H~2~O`, `2^10^`, `x^2^`); they followed the `_` rule and stayed text.
-
-## [2.0.0] - 2026-12-04
-
-### Added
-- **AST Schema `v2.0` (`schema/markplus-ast.v2.0.schema.json`)**:
-  - Unified typed attributes (`id`, `classes`, `attrs` with lossless numbers, booleans, strings, and string arrays) across `heading`, `fenced`, `directive`, `widget`, `link`, and `image`.
-  - Rich inline `children` on `widget` nodes (`:[**rich**]{tooltip ...}`).
-  - Recursive `children: BlockNode[]` on container `directive`s (`:::name` / `::::name`) and optional `"kind"` on GFM alert `blockquote`s.
-  - Exact 0-indexed UTF-8 `"range": [start, end]` spans across block and inline nodes.
-  - Optional `"plugin_data"` on `SiteAsset` and `"data"` enrichment slots on `fenced`, `directive`, and `widget` nodes.
-- **Native $O(N)$ MarkPlus Parser (`src/parser/`)**:
-  - Replaced `pulldown-cmark` at runtime with a dedicated linear-time block (`BlockTree` arena) and 5-pass inline arena parser with explicit heap stacks (WASM stack-overflow safe) and `MAX_NESTING_DEPTH = 48` capping (`src/depth.rs`).
-  - Added `ParseMode::{Compat, Canonical}`, `parse_document_with_diagnostics`, `parse_document_with_mode`, `parse_body_with_diagnostics`, and `parse_body_with_mode` with structured `Diagnostic` reporting.
-- **AST Normalization & Canonical Emitter (`normalize.rs`, `canonical.rs`)**:
-  - Added `normalize_asset`, `to_canonical_markdown`, and `convert_document` to convert legacy constructs (GFM alerts, wikilinks, indented code, safe HTML) into round-trip-verified canonical MarkPlus Markdown.
-- **Stage 2 `CorePlugin` Pipeline (`plugin.rs`)**:
-  - Added `CorePlugin`, `CorePluginRegistry`, `CompileOptions`, `DiagnosticSink`, `ensure_plugin_data`, `ensure_node_data`, and `validate_plugin_output` with atomic rollback on error and single-threaded WASM compatibility.
-- **Expanded WebAssembly API**:
-  - Added `get_canonical_markdown`, `get_canonical_with_diagnostics_json`, and `get_document_with_diagnostics_json`, and enabled `validate_asset_json_str`, `validate_asset_json_value`, and `parse_json_data_to_ast` on `wasm32`.
-- **Documentation & Conformance Suites**:
-  - Added `docs/developer-guide.md`, rewrote `docs/usage.md` and `docs/ast-reference.md` for `v2.0`, and added 862-example spec conformance, canonical round-trip, differential fuzz, property range, and 60-pattern pathological scaling suites.
-
-### Changed
-- `CompileError` now includes `CompileError::Plugin(PluginError)` alongside `CompileError::InvalidFrontmatter(String)`.
-- Hardened `yaml.rs` frontmatter parser against single-character quote panics, deep nesting (`MAX_YAML_DEPTH = 48`), silent nested-block drops, escape sequences, and `null` scalars; frontmatter is validated before body parsing.
-- `NormalizeOptions { wikilink_ext }` with `normalize_asset_with` and `convert_document_with`: choose the extension given to `[[wikilink]]` pages (default `.md`; `""` for none). `normalize_asset` / `convert_document` are unchanged.
-- `yaml.rs` also reads a block list written at its key's own indent (`tags:` then `- a`), the empty flow map `{}`, and block scalars: `|` literal and `>` folded, with `-`/`+` chomping and an optional indentation digit.
-- Canonical frontmatter writing (`to_canonical_markdown`) now quotes keys that start with a YAML indicator character (e.g. `- a`, `[k]`) and writes empty maps as `{}` and maps or lists inside lists as nested blocks, so every frontmatter value the parser reads round-trips unchanged.
-- Deduplicated source-language extension tables in `code.rs` and clamped `csv.rs` `col_range` bounds.
-- Declared MSRV `rust-version = "1.88"` (`edition = "2024"`).
+- `^sup^` and `~sub~` work inside a word: `H~2~O`, `2^10^`, `x^2^`.
+- A lone quote character in frontmatter no longer panics.
 
 ### Removed
-- Removed runtime `pulldown-cmark` dependency (kept solely in `[dev-dependencies]` as a differential-fuzz oracle) and deleted legacy prepass/event-filter modules (`event_filter.rs`, `ast.rs`, `config.rs`).
+- The public modules `ast`, `config`, `event_filter` and `yaml`. To parse a document, use the functions at the crate root; `yaml::parse_yaml_str` and `yaml::read_yaml_file` have no replacement.
+- The `pulldown-cmark` dependency; only the tests still use it, for comparison.
 
 ## [1.2.0] - 2026-07-16
 
