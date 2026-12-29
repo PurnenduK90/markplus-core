@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use markplus_core::{
     Diagnostic, parse_body_with_diagnostics, parse_document_with_diagnostics, strip_frontmatter,
-    validate_plugin_output,
+    validate_ast,
 };
 use serde_json::Value;
 
@@ -178,11 +178,11 @@ fn check_input(input: &str, validator: &jsonschema::Validator) {
             "schema validation failed for input {input:?}:\n{}\nAST: {full_val}",
             errors.join("\n")
         );
-        // The plugin-output structural check must never reject genuine parser output
+        // The structure check must never reject genuine parser output
         assert_eq!(
-            validate_plugin_output(&out.asset),
+            validate_ast(&out.asset),
             Ok(()),
-            "validate_plugin_output rejected parser output for input {input:?}"
+            "validate_ast rejected parser output for input {input:?}"
         );
     }
 }

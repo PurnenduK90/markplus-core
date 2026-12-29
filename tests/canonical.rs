@@ -11,9 +11,8 @@ mod support {
 
 use markplus_core::json::SiteAsset;
 use markplus_core::{
-    CompileOptions, CorePluginRegistry, ParseMode, convert_document, normalize_asset,
-    parse_document_with, parse_document_with_diagnostics, parse_document_with_mode,
-    to_canonical_markdown,
+    ParseMode, convert_document, normalize_asset, parse_document_with_diagnostics,
+    parse_document_with_mode, to_canonical_markdown,
 };
 use markplus_spec_tests::{Suite, examples};
 use serde_json::{Value, json};
@@ -115,12 +114,9 @@ fn core05_mixed_document_converts_to_canonical_with_no_warnings() {
                     :[x]{tooltip text=y}\n";
     assert_eq!(text, expected);
 
-    // The canonical text parses in Canonical mode with zero warnings, also
-    // through the plugin entry point.
+    // The canonical text parses in Canonical mode with zero warnings.
     let out = parse_document_with_mode(&text, ParseMode::Canonical).expect("parses");
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
-    let options = CompileOptions::new().with_parse_mode(ParseMode::Canonical);
-    parse_document_with(&text, &CorePluginRegistry::new(), &options).expect("parses");
 
     // The Compat source itself is flagged in Canonical mode.
     let compat = parse_document_with_mode(md, ParseMode::Canonical).expect("parses");
@@ -719,4 +715,24 @@ fn convert_writes_plugin_fences_as_directives() {
     };
     assert_eq!(codes(md), ["canonical.plugin_fence"; 3]);
     assert!(codes(&text).is_empty());
+}
+
+/// Convert rewrites one text and reads no other file, so an include stays an
+/// include (whether or not its file exists).
+#[test]
+fn convert_leaves_includes_as_they_are() {
+    let md = "# Book\n\n:::include {src=\"chapters/one.md\" shift=1}\n:::\n\n\
+              :::include {src=\"data/gain.csv\" rows=\"1-20\"}\n:::\n";
+    let (text, diags) = convert_document(md).expect("converts");
+    assert!(diags.is_empty(), "{diags:?}");
+    let before = markplus_core::parse_document(md).expect("parses").ast;
+    let after = markplus_core::parse_document(&text).expect("parses").ast;
+    let includes = |ast: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        ast.iter()
+            .filter(|n| n["name"] == "include")
+            .map(|n| n["attrs"].clone())
+            .collect()
+    };
+    assert_eq!(includes(&after).len(), 2, "{text}");
+    assert_eq!(includes(&after), includes(&before), "{text}");
 }

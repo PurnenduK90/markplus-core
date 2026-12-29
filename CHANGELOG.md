@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - Unreleased
+
+Core only parses and converts now. The plugin interface moved to the [`markplus`](https://crates.io/crates/markplus) crate, which is where the plugins are. This breaks Rust code that used the interface from here. The AST and the output of every parse function are unchanged.
+
+### Added
+- `validate_ast` checks an AST that was changed after parsing: only known node types, and `data` only where the schema allows it. `structure::DATA_NODE_TYPES` lists the nodes that may have `data`.
+
+### Removed
+- `CorePlugin`, `CorePluginContext`, `CorePluginRegistry`, `CompileOptions`, `PluginError`, `ensure_node_data` and `ensure_plugin_data`. Use `ExpandPlugin`, `ExpandContext`, `ExpandRegistry`, `ExpandOptions`, `ExpandError` and the same two functions from `markplus::expand`.
+- `apply_core_plugins`, `parse_document_with` and `parse_document_with_plugins_and_diagnostics`. Use `markplus::Pipeline`, or `parse_document_with_mode` and then `ExpandRegistry::expand`.
+- `DiagnosticSink`: `ExpandRegistry::expand` returns the warnings.
+- `validate_plugin_output`, now called `validate_ast`.
+- `CompileError::Plugin`: `InvalidFrontmatter` is the only error left.
+- The WebAssembly download on GitHub releases. Build it with `wasm-pack build --target web --release`; the one of 2.0.0 stays.
+
 ## [2.0.0] - 2026-12-27
 
 Parsing, the AST and part of the Rust API changed. If you read the AST, start with `schema/CHANGELOG.md`.

@@ -1,6 +1,6 @@
 # `markplus-core` Roadmap (`v2.0+`)
 
-This document reflects the state of `markplus-core` as of **`v2.0.0`** (native $O(N)$ parser, AST Schema `v2.0`, `CorePlugin` pipeline, and `Compat` → `Canonical` normalization) and outlines planned architectural optimizations and ecosystem milestones.
+This document reflects the state of `markplus-core` as of **`v2.1.0`** (native $O(N)$ parser, AST Schema `v2.0`, and `Compat` → `Canonical` normalization) and outlines planned architectural optimizations and ecosystem milestones.
 
 ---
 
