@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.1.0] - Unreleased
+## [2.1.0] - 2026-12-29
 
 Core only parses and converts now. The plugin interface moved to the [`markplus`](https://crates.io/crates/markplus) crate, which is where the plugins are. This breaks Rust code that used the interface from here. The AST and the output of every parse function are unchanged.
 
