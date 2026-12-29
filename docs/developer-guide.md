@@ -1,31 +1,30 @@
 # `markplus_core` — Developer & Architecture Guide
 
-This guide explains the internal architecture, safety invariants, plugin extension contract, and verification workflow of `markplus_core`.
+This guide explains the internal architecture, safety invariants, and verification workflow of `markplus_core`.
 
 ---
 
 ## 1. End-to-End Compilation Pipeline
 
-`markplus_core` is a two-stage, zero-renderer compiler designed to run identically on native platforms and `wasm32-unknown-unknown`:
+`markplus_core` is a zero-renderer compiler designed to run identically on native platforms and `wasm32-unknown-unknown`:
 
 ```mermaid
 flowchart TD
   raw["raw_md (&str)"] --> fm
   fm["1. Frontmatter and BOM prepass<br/>frontmatter.rs, yaml.rs<br/>zero-copy BOM and --- split, YAML → meta"]
-  fm --> block["2. Stage 1A: block parser<br/>block.rs, scan.rs, entities.rs<br/>CommonMark containers, ::: directives, tables,<br/>alerts, footnotes, definition lists → flat BlockTree arena"]
-  block --> inline["3. Stage 1B: inline parser<br/>inline.rs, attrs.rs, punct.rs<br/>5 passes: tokenize, brackets, emphasis,<br/>extended autolinks, coalesce"]
-  inline --> builder["4. Stage 1C: AST builder and depth guard<br/>ast.rs, depth.rs<br/>iterative lowering, math_block split,<br/>canonical.* warnings, MAX_NESTING_DEPTH = 48"]
-  builder --> plugins["5. Stage 2: CorePluginRegistry (optional)<br/>plugin.rs<br/>transforms in registration order,<br/>snapshot/rollback, output validation"]
-  plugins --> asset["SiteAsset"]
-  asset -.-> norm["6. normalize_asset (optional)<br/>normalize.rs<br/>Compat nodes → canonical nodes"]
+  fm --> block["2. Block parser<br/>block.rs, scan.rs, entities.rs<br/>CommonMark containers, ::: directives, tables,<br/>alerts, footnotes, definition lists → flat BlockTree arena"]
+  block --> inline["3. Inline parser<br/>inline.rs, attrs.rs, punct.rs<br/>5 passes: tokenize, brackets, emphasis,<br/>extended autolinks, coalesce"]
+  inline --> builder["4. AST builder and depth guard<br/>ast.rs, depth.rs<br/>iterative lowering, math_block split,<br/>canonical.* warnings, MAX_NESTING_DEPTH = 48"]
+  builder --> asset["SiteAsset"]
+  asset -.-> norm["5. normalize_asset (optional)<br/>normalize.rs<br/>Compat nodes → canonical nodes"]
   norm -.-> canon["to_canonical_markdown<br/>canonical.rs<br/>round-trip-safe MarkPlus text"]
 ```
 
 Stage details:
 
-- **Stage 1A** works line by line with 4-column tab stops, and records
+- The **block parser** works line by line with 4-column tab stops, and records
   zero-copy `Line` byte spans plus the link reference-definition map.
-- **Stage 1B** runs per leaf block or table cell on a flat, sibling-linked
+- The **inline parser** runs per leaf block or table cell on a flat, sibling-linked
   `Vec<Node>` arena:
   1. tokenize text, escapes, entities, code spans, math (`$`/`$$`), raw HTML,
      autolinks, brackets;
@@ -36,7 +35,7 @@ Stage details:
   4. GFM extended autolinks (`www.`, `http(s)://`, `ftp://`, bare emails);
   5. coalesce adjacent text and materialise `Vec<Value>` iteratively (no
      call-stack recursion).
-- **Stage 1C** lowers `BlockTree` → `Vec<Value>` with an explicit
+- The **AST builder** lowers `BlockTree` → `Vec<Value>` with an explicit
   `Vec<Frame>` stack; `depth::enforce_max_depth` caps nesting iteratively.
 
 ---
@@ -56,8 +55,8 @@ Stage details:
 | `src/parser/entities.rs` | Static sorted lookup table of all 2,125 HTML5 named character references (binary-searched) |
 | `src/parser/punct.rs` | Compact bit-packed Unicode general-category punctuation table (~2.9 KB) for CommonMark flanking rules |
 | `src/depth.rs` | Iterative `MAX_NESTING_DEPTH = 48` tree flattener + iterative drop guard preventing `serde_json::Value` stack overflow |
-| `src/diagnostics.rs` | `Diagnostic`, `DiagnosticSeverity`, and `ParseOutput` types |
-| `src/plugin.rs` | `CorePlugin`, `CorePluginRegistry`, `CompileOptions`, `DiagnosticSink`, and `validate_plugin_output` |
+| `src/diagnostics.rs` | `Diagnostic`, `DiagnosticSeverity` and `ParseOutput` types; `LineIndex`, which finds the line and column of a range |
+| `src/structure.rs` | `validate_ast`: the structure rules of the AST, for programs that change it after parsing |
 | `src/normalize.rs` | `normalize_asset` (`Compat` AST → canonical MarkPlus AST) and safe HTML tag/tree converters |
 | `src/canonical.rs` | `to_canonical_markdown` deterministic MarkPlus printer with context-sensitive escaping |
 | `src/yaml.rs` | Dependency-free, WASM-safe YAML frontmatter parser: block maps/lists, flow lists, block scalars (`MAX_YAML_DEPTH = 48`); subset in `docs/parsing-spec.md` §1 |
@@ -77,7 +76,7 @@ WebAssembly linear memory typically provides a small call stack (~1 MB). Adversa
 - `BlockTree` (`Vec<Block>`) and `Inline` (`Vec<Node>`) use flat index arenas.
 - `parser::ast::build`, `parser::inline::build_values`, and `depth::enforce_max_depth` use explicit heap `Vec` work stacks.
 - Note: Do **not** use `serde_json::json!({ "children": children_vec })` when constructing arbitrarily nested AST nodes — `json!` recursively invokes `to_value` on embedded `Vec<Value>`s. Insert `Value::Array(children_vec)` into a `serde_json::Map` directly so ownership moves in $O(1)$.
-- Bounded recursive helpers (`yaml.rs`, `plugin.rs`, `normalize.rs`, `canonical.rs`) enforce explicit depth caps (`MAX_YAML_DEPTH = 48`, `MAX_PLUGIN_AST_DEPTH = 56`, `MAX_DEPTH`).
+- Bounded recursive helpers (`yaml.rs`, `structure.rs`, `normalize.rs`, `canonical.rs`) enforce explicit depth caps (`MAX_YAML_DEPTH = 48`, `MAX_AST_DEPTH = 56`, `MAX_DEPTH`).
 
 ### 3.2 Linear $O(N)$ Time & Memory Bounds
 Every scanner and pass is guarded against quadratic $O(N^2)$ blowups (verified continuously by `tests/pathological.rs` across 60 adversarial patterns from $n = 500$ to $n = 4000$):
@@ -98,54 +97,21 @@ Runtime dependencies are intentionally restricted to `serde`, `serde_json`, `was
 
 ---
 
-## 4. Authoring a Stage 2 `CorePlugin`
+## 4. What Core Leaves to Others
 
-Stage 2 plugins implement [`CorePlugin`](../src/plugin.rs):
+Core reads **one** document or file and knows nothing about projects or plugins. The crates split the work like this:
 
-```rust
-use markplus_core::{
-    CompileOptions, CorePlugin, CorePluginContext, CorePluginRegistry, PluginError,
-    ensure_node_data, ensure_plugin_data, parse_document_with_plugins_and_diagnostics,
-};
-use markplus_core::json::SiteAsset;
-use serde_json::{Value, json};
+1. **Parse** (`markplus_core`): text → AST.
+2. **Expand** (`markplus`): `ExpandPlugin`s change the AST. `:::include` inserts other files, `:::mermaid` gets its SVG, `:::toc` its headings. Guide: [creating a plugin](https://github.com/PurnenduK90/markplus-oss/blob/main/docs/creating-a-plugin.md).
+3. **Render** (`markplus_render`): AST → HTML or Typst.
 
-pub struct MermaidStubPlugin;
+So `:::include` is an ordinary directive here, and `convert_document` leaves it as written. A feature that needs a second file, a tool or the whole project does not belong in core.
 
-impl CorePlugin for MermaidStubPlugin {
-    fn name(&self) -> &'static str {
-        "mermaid"
-    }
+Rules for a program that changes the AST, all checked by `validate_ast`:
 
-    fn transform(
-        &self,
-        asset: &mut SiteAsset,
-        ctx: &CorePluginContext<'_>,
-    ) -> Result<(), PluginError> {
-        let mut count = 0usize;
-        for block in &mut asset.ast {
-            if block["t"] == "fenced" && block["name"] == "mermaid" {
-                if block["raw"].as_str().unwrap_or("").trim().is_empty() {
-                    // Automatically prefixed as `mermaid.empty_diagram`
-                    ctx.warn("empty_diagram", "empty mermaid block skipped", None);
-                    continue;
-                }
-                if let Some(data) = ensure_node_data(block) {
-                    data.insert("svg".into(), Value::String("<svg/>".into()));
-                    count += 1;
-                }
-            }
-        }
-        ensure_plugin_data(asset).insert("mermaid_diagrams".into(), json!(count));
-        Ok(())
-    }
-}
-```
-
-### Plugin Contract Rules
-1. **Allowed enrichment slots:** Only `asset.plugin_data` and `node["data"]` on `fenced`, `directive`, and `widget` nodes may hold custom plugin fields. Attaching `"data"` to any other node type (such as `heading` or `paragraph`), emitting an unknown `"t"`, placing an inline node at top-level `asset.ast`, or exceeding `MAX_PLUGIN_AST_DEPTH` (`56`) is rejected by `validate_plugin_output`.
-2. **WASM compatibility:** On native targets `CorePlugin` requires `Send + Sync` so `CorePluginRegistry` can be shared across threads; on single-threaded `wasm32` targets the `Send + Sync` bound is automatically relaxed (`PluginSendSync`), allowing JS-closure-backed plugins.
-3. **Recursive includes:** Plugins that compile nested files must call `ctx.options.nested()?` to increment `include_depth` and enforce `max_include_depth` (default `16`).
+- Its own data goes only in `asset.plugin_data`, and in `node["data"]` (an object) on `fenced`, `directive` and `widget` nodes.
+- Every `"t"` is a known node type, and only block nodes are at the top level of `asset.ast`.
+- Nesting is at most `MAX_AST_DEPTH` (`56`) levels.
 
 ---
 
@@ -175,7 +141,7 @@ git -C ..\markplus-spec-tests diff
 ## 6. Schema Versioning & Quality Gates
 
 ### Schema Versioning (`schema/markplus-ast.v2.0.schema.json`)
-1. Update the JSON Schema **first**, then `src/plugin.rs::KNOWN_NODE_TYPES` (enforced by `known_node_types_match_v2_json_schema`), `src/json.rs`, and `docs/ast-reference.md`.
+1. Update the JSON Schema **first**, then `src/structure.rs::KNOWN_NODE_TYPES` (enforced by `known_node_types_match_v2_json_schema`), `src/json.rs`, and `docs/ast-reference.md`.
 2. Adding an optional field or new node type bumps `SCHEMA_MINOR`; renaming a `"t"` discriminator, removing a field, or changing a field's type bumps `SCHEMA_MAJOR`.
 
 ### Mandatory Pre-Completion Quality Gates

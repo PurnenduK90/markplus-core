@@ -19,7 +19,7 @@
 //! - `schema` — major/minor version (`{ "major": 2, "minor": 0 }`) so renderers can detect breaking changes.
 //! - `meta` — parsed YAML frontmatter as a JSON value tree (works on both native and WASM).
 //! - `ast` — array of MarkPlus `v2.0` block nodes (see `docs/ast-reference.md`).
-//! - `plugin_data` — optional document-level post-parse plugin enrichment map.
+//! - `plugin_data` — optional document-level data added after parsing.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -51,7 +51,7 @@ pub struct SiteAsset {
     pub meta: Option<Value>,
     /// MarkPlus AST — array of block nodes.
     pub ast: Vec<Value>,
-    /// Optional document-level post-parse CorePlugin enrichment map (v2.0+).
+    /// Optional document-level data added after parsing (v2.0+), such as a table of contents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_data: Option<Map<String, Value>>,
 }
@@ -98,7 +98,7 @@ impl SiteAsset {
         }
     }
 
-    /// Attach or replace document-level plugin enrichment data.
+    /// Attach or replace document-level data added after parsing.
     pub fn with_plugin_data(mut self, plugin_data: Map<String, Value>) -> Self {
         self.plugin_data = Some(plugin_data);
         self

@@ -2,8 +2,8 @@
 
 Every MarkPlus document compiles to a `SiteAsset` JSON payload conforming to [`schema/markplus-ast.v2.0.schema.json`](../schema/markplus-ast.v2.0.schema.json).
 
-- **Deterministic & plugin-independent:** Stage 1 parsing produces identical AST node shapes on every machine and target (`native` and `wasm32`) regardless of installed plugins.
-- **Stage 2 enrichment slots:** Post-parse `CorePlugin`s may attach structured metadata only to top-level `plugin_data` and to optional `"data"` objects on the three extensible node types: `fenced`, `directive`, and `widget`.
+- **Deterministic & plugin-independent:** parsing produces identical AST node shapes on every machine and target (`native` and `wasm32`) regardless of installed plugins.
+- **Slots for later data:** programs that change the AST after parsing, such as the expand plugins of the `markplus` crate, may attach structured metadata only to top-level `plugin_data` and to optional `"data"` objects on the three extensible node types: `fenced`, `directive`, and `widget`.
 
 ---
 
@@ -28,7 +28,7 @@ Every MarkPlus document compiles to a `SiteAsset` JSON payload conforming to [`s
 | `schema` | `{ "major": 2, "minor": 0 }` | Yes | Semantic AST contract version |
 | `meta` | `object` | No | Parsed YAML frontmatter mapping (omitted when no frontmatter is present) |
 | `ast` | `BlockNode[]` | Yes | Ordered array of top-level block nodes |
-| `plugin_data` | `object` | No | Document-level data populated by Stage 2 `CorePlugin`s |
+| `plugin_data` | `object` | No | Document-level data added after parsing |
 
 ---
 

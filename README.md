@@ -21,7 +21,7 @@ A universal, high-performance Markdown → AST (`v2.0`) compiler written in Rust
 | **Frontmatter** | Dependency-free, WASM-safe YAML frontmatter parser (`meta` extracted identically on native and Wasm) |
 | **Native $O(N)$ parser** | CommonMark 0.31.2 + GFM (tables, task lists, strikethrough, extended autolinks), footnotes, math, alerts, definition lists, superscript/subscript; exact UTF-8 byte ranges, explicit stack bounds, zero `pulldown-cmark` at runtime |
 | **Compat & Canonical modes** | Legacy syntax (`[[wikilinks]]`, `> [!NOTE]`, indented code, raw HTML) always parses; `ParseMode::Canonical` reports `canonical.*` warnings and `convert_document` normalizes & emits canonical MarkPlus text |
-| **Post-parse `CorePlugin`s** | Pure, atomic Stage 2 AST enrichment (`plugin_data` and `data` slots on `fenced`, `directive`, `widget`) |
+| **Room for plugins, but none inside** | The AST has slots for data added after parsing (`plugin_data`, and `data` on `fenced`, `directive`, `widget`); `validate_ast` checks a changed AST. The plugins are in [`markplus`](https://crates.io/crates/markplus) |
 | **Data & Media Helpers** | Parse `.json` and `.csv` into `table`/`definition_list` AST nodes; wrap source code (46 languages) and Mermaid (`.mmd`) into `fenced` AST nodes |
 | **Unified attributes** | Consistent `{ #id .class key=val }` across headings, fenced blocks, directives, widgets, links, and images |
 | **Container directives & widgets** | Recursive `:::name` … `:::/name` container blocks and `:[**rich**]{tooltip text="..."}` inline widgets |
@@ -34,9 +34,9 @@ A universal, high-performance Markdown → AST (`v2.0`) compiler written in Rust
 markplus-core/
 ├── Cargo.toml
 ├── docs/
-│   ├── usage.md             ← User guide (Rust API, ParseMode, plugins, data helpers, WASM)
+│   ├── usage.md             ← User guide (Rust API, ParseMode, data helpers, WASM)
 │   ├── ast-reference.md     ← Complete 31-node MarkPlus AST v2.0 reference
-│   ├── developer-guide.md   ← Internal pipeline, invariants, plugin authoring & test suites
+│   ├── developer-guide.md   ← Internal pipeline, invariants & test suites
 │   └── parsing-spec.md      ← Normative parsing specification
 ├── schema/
 │   └── markplus-ast.v2.0.schema.json ← Formal JSON Schema 2020-12 contract
@@ -56,7 +56,7 @@ markplus-core/
 │   ├── canonical.rs         ← AST → canonical MarkPlus text (`to_canonical_markdown`)
 │   ├── depth.rs             ← Iterative AST nesting cap (`MAX_NESTING_DEPTH = 48`)
 │   ├── diagnostics.rs       ← Non-fatal `Diagnostic` & `ParseOutput`
-│   ├── plugin.rs            ← `CorePlugin` trait, atomic registry & output validator
+│   ├── structure.rs         ← AST structure rules (`validate_ast`)
 │   ├── yaml.rs              ← Pure-Rust YAML frontmatter parser
 │   ├── json.rs              ← `SiteAsset` wire format, validator & JSON data parser
 │   ├── csv.rs               ← CSV → `table` AST parser (native)
@@ -145,9 +145,9 @@ const canonical = get_canonical_markdown(rawMarkdown);
 
 ## Documentation
 
-- [`docs/usage.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/usage.md) — User guide (Rust API, `ParseMode`, diagnostics, plugins, data helpers, and WASM)
+- [`docs/usage.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/usage.md) — User guide (Rust API, `ParseMode`, diagnostics, data helpers, and WASM)
 - [`docs/ast-reference.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/ast-reference.md) — Complete 31-node MarkPlus AST `v2.0` reference
 - [`docs/parsing-spec.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/parsing-spec.md) — Normative syntax → AST mapping, limits, Compat → Canonical conversion, and every intentional difference from CommonMark
-- [`docs/developer-guide.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/developer-guide.md) — Internal compiler pipeline, invariants, `CorePlugin` authoring, and test suites
+- [`docs/developer-guide.md`](https://github.com/PurnenduK90/markplus-core/blob/main/docs/developer-guide.md) — Internal compiler pipeline, invariants, and test suites
 - [`schema/markplus-ast.v2.0.schema.json`](https://github.com/PurnenduK90/markplus-core/blob/main/schema/markplus-ast.v2.0.schema.json) — Formal JSON Schema 2020-12 contract
 - [`schema/CHANGELOG.md`](https://github.com/PurnenduK90/markplus-core/blob/main/schema/CHANGELOG.md) — Schema versioning history and breaking-change policy

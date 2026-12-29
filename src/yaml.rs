@@ -42,18 +42,35 @@ pub(crate) fn parse_yaml_frontmatter(raw: Option<&str>) -> Result<Option<Value>,
     }
 
     let mut idx = 0;
-    let parsed = parse_block(&lines, &mut idx, 0, 0, false);
-    match parsed {
-        Some(Value::Object(map)) if next_significant(&lines, idx).is_none() => {
-            if map.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(Value::Object(map)))
-            }
-        }
-        _ => Err(CompileError::InvalidFrontmatter("invalid block".into())),
+    match parse_block(&lines, &mut idx, 0, 0, false) {
+        Ok(Value::Object(map)) if map.is_empty() => Ok(None),
+        Ok(Value::Object(map)) => Ok(Some(Value::Object(map))),
+        // At indent 0 a block only ends with the text, so it is a list.
+        Ok(_) => Err(YamlError {
+            line: next_significant(&lines, 0).unwrap_or(0),
+            reason: "expected `key: value`, not a list",
+        }),
+        Err(e) => Err(e),
     }
+    .map_err(|e| {
+        // From an index to a line number, and past the opening `---`.
+        CompileError::InvalidFrontmatter(format!("line {}: {}", e.line + 2, e.reason))
+    })
 }
+
+/// Why the YAML is invalid, and the index of the line.
+#[derive(Debug)]
+struct YamlError {
+    line: usize,
+    reason: &'static str,
+}
+
+const TOO_DEEP: &str = "nested too deeply";
+const TAB_INDENT: &str = "indented with a tab; use spaces";
+const MIXED: &str = "list items (`- …`) and `key: value` lines are mixed";
+const QUOTE: &str = "a value that starts with a quote must end with the same quote";
+const ESCAPED_QUOTE: &str = "the closing quote is escaped with `\\`";
+const LIST: &str = "brackets or quotes in the `[…]` list do not match";
 
 /// Index of the first line at or after `from` that is neither blank nor a
 /// whole-line `#` comment.
@@ -77,9 +94,10 @@ fn parse_block(
     current_indent: usize,
     depth: usize,
     items_only: bool,
-) -> Option<Value> {
+) -> Result<Value, YamlError> {
+    let fail = |line, reason| Err(YamlError { line, reason });
     if depth > MAX_YAML_DEPTH {
-        return None;
+        return fail(next_significant(lines, *idx).unwrap_or(0), TOO_DEEP);
     }
 
     let mut map = Map::new();
@@ -89,7 +107,7 @@ fn parse_block(
     while let Some(i) = next_significant(lines, *idx) {
         let line = lines[i];
         if line.starts_with('\t') {
-            return None;
+            return fail(i, TAB_INDENT);
         }
         let indent = get_indent(line);
         if indent < current_indent {
@@ -97,7 +115,7 @@ fn parse_block(
             break;
         }
         if indent > current_indent {
-            return None;
+            return fail(i, "unexpected indentation");
         }
         let trimmed = line[indent..].trim_end();
         if items_only && !is_list_item(trimmed) {
@@ -108,30 +126,29 @@ fn parse_block(
 
         if is_list_item(trimmed) {
             if is_list == Some(false) {
-                return None;
+                return fail(i, MIXED);
             }
             is_list = Some(true);
             let val = trimmed.strip_prefix('-').unwrap_or("").trim();
             list.push(parse_value(lines, idx, val, current_indent, depth, false)?);
         } else if let Some((raw_key, val)) = split_key_val(trimmed) {
             if is_list == Some(true) {
-                return None;
+                return fail(i, MIXED);
             }
             is_list = Some(false);
-            let key = parse_key(raw_key)?;
+            let key = parse_key(raw_key).map_err(|reason| YamlError { line: i, reason })?;
             let same_indent_list = !items_only;
             let v = parse_value(lines, idx, val, current_indent, depth, same_indent_list)?;
             map.insert(key, v);
         } else {
-            return None;
+            return fail(i, "expected `key: value`");
         }
     }
 
-    match is_list {
-        Some(true) => Some(Value::Array(list)),
-        Some(false) => Some(Value::Object(map)),
-        None => None,
-    }
+    Ok(match is_list {
+        Some(true) => Value::Array(list),
+        _ => Value::Object(map),
+    })
 }
 
 /// The value after `key:` or `-` on a line at `indent`: a block scalar, an
@@ -144,21 +161,26 @@ fn parse_value(
     indent: usize,
     depth: usize,
     same_indent_list: bool,
-) -> Option<Value> {
+) -> Result<Value, YamlError> {
     if let Some(header) = BlockScalarHeader::parse(val) {
-        return Some(Value::String(parse_block_scalar(
+        return Ok(Value::String(parse_block_scalar(
             lines, idx, indent, header,
         )));
     }
     if !val.is_empty() {
-        return parse_scalar(val, depth + 1);
+        // `idx` is already past the line that holds the value.
+        let line = *idx - 1;
+        return parse_scalar(val, depth + 1).map_err(|reason| YamlError { line, reason });
     }
     let Some(next_i) = next_significant(lines, *idx) else {
-        return Some(Value::Null);
+        return Ok(Value::Null);
     };
     let next = lines[next_i];
     if next.starts_with('\t') {
-        return None;
+        return Err(YamlError {
+            line: next_i,
+            reason: TAB_INDENT,
+        });
     }
     let next_ind = get_indent(next);
     if next_ind > indent {
@@ -166,7 +188,7 @@ fn parse_value(
     } else if next_ind == indent && same_indent_list && is_list_item(next[next_ind..].trim_end()) {
         parse_block(lines, idx, indent, depth + 1, true)
     } else {
-        Some(Value::Null)
+        Ok(Value::Null)
     }
 }
 
@@ -307,16 +329,16 @@ fn get_indent(s: &str) -> usize {
     s.bytes().take_while(|&b| b == b' ').count()
 }
 
-fn parse_key(raw_key: &str) -> Option<String> {
+fn parse_key(raw_key: &str) -> Result<String, &'static str> {
     if raw_key.is_empty() {
-        return None;
+        return Err("no key before the `:`");
     }
     if raw_key.len() >= 2 && raw_key.starts_with('"') && raw_key.ends_with('"') {
         unescape_double_quoted(&raw_key[1..raw_key.len() - 1])
     } else if raw_key.len() >= 2 && raw_key.starts_with('\'') && raw_key.ends_with('\'') {
-        Some(raw_key[1..raw_key.len() - 1].replace("''", "'"))
+        Ok(raw_key[1..raw_key.len() - 1].replace("''", "'"))
     } else {
-        Some(raw_key.to_string())
+        Ok(raw_key.to_string())
     }
 }
 
@@ -348,62 +370,62 @@ fn split_key_val(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_scalar(s: &str, depth: usize) -> Option<Value> {
+fn parse_scalar(s: &str, depth: usize) -> Result<Value, &'static str> {
     if depth > MAX_YAML_DEPTH {
-        return None;
+        return Err(TOO_DEEP);
     }
     if s == "true" {
-        Some(Value::Bool(true))
+        Ok(Value::Bool(true))
     } else if s == "false" {
-        Some(Value::Bool(false))
+        Ok(Value::Bool(false))
     } else if s == "null" || s == "~" {
-        Some(Value::Null)
+        Ok(Value::Null)
     } else if s == "{}" {
-        Some(Value::Object(Map::new()))
+        Ok(Value::Object(Map::new()))
     } else if s.starts_with('"') {
         if s.len() < 2 || !s.ends_with('"') {
-            return None;
+            return Err(QUOTE);
         }
         unescape_double_quoted(&s[1..s.len() - 1]).map(Value::String)
     } else if s.starts_with('\'') {
         if s.len() < 2 || !s.ends_with('\'') {
-            return None;
+            return Err(QUOTE);
         }
-        Some(Value::String(s[1..s.len() - 1].replace("''", "'")))
+        Ok(Value::String(s[1..s.len() - 1].replace("''", "'")))
     } else if s.starts_with('[') && s.ends_with(']') && s.len() >= 2 {
         let inner = s[1..s.len() - 1].trim();
         if inner.is_empty() {
-            return Some(Value::Array(Vec::new()));
+            return Ok(Value::Array(Vec::new()));
         }
-        let parts = split_flow_items(inner)?;
+        let parts = split_flow_items(inner).ok_or(LIST)?;
         let mut items = Vec::with_capacity(parts.len());
         for part in parts {
             let trimmed = part.trim();
             if trimmed.is_empty() {
-                return None;
+                return Err("empty item in the `[…]` list");
             }
             items.push(parse_scalar(trimmed, depth + 1)?);
         }
-        Some(Value::Array(items))
+        Ok(Value::Array(items))
     } else if let Ok(i) = s.parse::<i64>() {
-        Some(Value::Number(i.into()))
+        Ok(Value::Number(i.into()))
     } else if let Ok(f) = s.parse::<f64>() {
         if let Some(n) = serde_json::Number::from_f64(f) {
-            Some(Value::Number(n))
+            Ok(Value::Number(n))
         } else {
-            Some(Value::String(s.to_string()))
+            Ok(Value::String(s.to_string()))
         }
     } else {
-        Some(Value::String(s.to_string()))
+        Ok(Value::String(s.to_string()))
     }
 }
 
-fn unescape_double_quoted(inner: &str) -> Option<String> {
+fn unescape_double_quoted(inner: &str) -> Result<String, &'static str> {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            match chars.next()? {
+            match chars.next().ok_or(ESCAPED_QUOTE)? {
                 '\\' => out.push('\\'),
                 '"' => out.push('"'),
                 'n' => out.push('\n'),
@@ -420,7 +442,7 @@ fn unescape_double_quoted(inner: &str) -> Option<String> {
             out.push(ch);
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 fn split_flow_items(inner: &str) -> Option<Vec<&str>> {
@@ -546,6 +568,32 @@ bare_item_list:
         );
         // A same-indent list still cannot be mixed into a list of its own.
         assert!(parse_yaml_frontmatter(Some("a:\n- 1\n  b: 2\n")).is_err());
+    }
+
+    #[test]
+    fn errors_name_the_line_in_the_file_and_the_reason() {
+        for (raw, line, reason) in [
+            ("a: 1\n\n# note\n  b: 2\n", 5, "unexpected indentation"),
+            ("a:\n\tb: 1\n", 3, "tab"),
+            ("\tb: 1\n", 2, "tab"),
+            ("a: 1\n- b\n", 3, "mixed"),
+            ("n:\n  - a\n  key: b\n", 4, "mixed"),
+            ("a: 1\r\njust text\r\n", 3, "expected `key: value`"),
+            ("a: 1\n: x\n", 3, "no key"),
+            ("a: 1\nb: \"open\n", 3, "quote"),
+            ("a: 'open\n", 2, "quote"),
+            ("a: \"open\\\"\n", 2, "escaped"),
+            ("t:\n  - ok\n  - [a, , b]\n", 4, "empty item"),
+            ("a: [x, [y]\n", 2, "do not match"),
+            ("\n- a\n- b\n", 3, "not a list"),
+        ] {
+            let CompileError::InvalidFrontmatter(message) =
+                parse_yaml_frontmatter(Some(raw)).expect_err(raw);
+            assert!(
+                message.starts_with(&format!("line {line}: ")) && message.contains(reason),
+                "{raw:?}: {message}"
+            );
+        }
     }
 
     fn meta(raw: &str) -> Value {

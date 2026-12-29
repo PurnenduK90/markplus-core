@@ -1,6 +1,6 @@
 # `markplus-core` Roadmap (`v2.0+`)
 
-This document reflects the state of `markplus-core` as of **`v2.0.0`** (native $O(N)$ parser, AST Schema `v2.0`, `CorePlugin` pipeline, and `Compat` → `Canonical` normalization) and outlines planned architectural optimizations and ecosystem milestones.
+This document reflects the state of `markplus-core` as of **`v2.1.0`** (native $O(N)$ parser, AST Schema `v2.0`, and `Compat` → `Canonical` normalization) and outlines planned architectural optimizations and ecosystem milestones.
 
 ---
 
@@ -41,7 +41,7 @@ This document reflects the state of `markplus-core` as of **`v2.0.0`** (native $
 ### 3.2 YAML Frontmatter & Structured Data Expansion
 - **Current State:** `src/yaml.rs` is a lightweight, WASM-safe frontmatter parser supporting nested block mappings, block/flow lists (including lists at their key's indent), block scalars (`|`, `>` with chomping), comments, escaped strings, booleans, numbers, and `null` (`MAX_YAML_DEPTH = 48`).
 - **Goal:** Expose `parse_yaml_data_to_ast` / `read_yaml_data_as_ast` mirroring `parse_json_data_to_ast`; consider non-empty flow maps (`{a: 1}`).
-- **Diagnostics:** Include 1-indexed `line` and `column` positions on `CompileError::InvalidFrontmatter` and `Diagnostic`.
+- **Diagnostics:** `LineIndex` and the message of `CompileError::InvalidFrontmatter` give the line since 2.1. In 3.0, consider `line` and `column` as fields.
 
 ### 3.3 Modular Data Ingestion Sub-Crates & Feature Flags
 - Introduce granular Cargo features (`csv`, `code`, `mermaid`, `json-data`) so downstream WASM consumers can build an ultra-minimal Markdown-only compiler with `--no-default-features`, and evaluate extracting standalone data/diagram adapters (`TOML`, `BibTeX`, `Typst`/`LaTeX` snippets) into workspace companion crates.

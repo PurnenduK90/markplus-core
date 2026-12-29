@@ -1,6 +1,6 @@
 # `markplus_core` — User Guide (`v2.0`)
 
-`markplus_core` is the universal, zero-renderer Markdown → AST (`v2.0`) compiler for the MarkPlus ecosystem. It compiles Markdown (with optional YAML frontmatter) into a deterministic, versioned JSON AST (`SiteAsset`), supports `Compat` and `Canonical` parsing modes with non-fatal diagnostics, normalizes legacy Markdown constructs into canonical MarkPlus syntax, and exposes a pure post-parse `CorePlugin` pipeline across both native and WebAssembly targets.
+`markplus_core` is the universal, zero-renderer Markdown → AST (`v2.0`) compiler for the MarkPlus ecosystem. It compiles Markdown (with optional YAML frontmatter) into a deterministic, versioned JSON AST (`SiteAsset`), supports `Compat` and `Canonical` parsing modes with non-fatal diagnostics, and normalizes legacy Markdown constructs into canonical MarkPlus syntax, on both native and WebAssembly targets.
 
 - **AST Reference:** [`docs/ast-reference.md`](ast-reference.md)
 - **Developer & Architecture Guide:** [`docs/developer-guide.md`](developer-guide.md)
@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-markplus_core = "2.0"
+markplus_core = "2.1"
 ```
 
 Minimum Supported Rust Version (MSRV): **Rust 1.88** (`edition = "2024"`).
@@ -48,7 +48,8 @@ Use `parse_document` or `parse_document_with_diagnostics` when compiling raw `.m
 
 ```rust
 use markplus_core::{
-    CompileError, ParseOutput, parse_document, parse_document_with_diagnostics, strip_frontmatter,
+    CompileError, LineIndex, ParseOutput, parse_document, parse_document_with_diagnostics,
+    strip_frontmatter,
 };
 
 fn compile_markdown(raw_md: &str) -> Result<String, CompileError> {
@@ -58,8 +59,11 @@ fn compile_markdown(raw_md: &str) -> Result<String, CompileError> {
     assert_eq!(asset.schema.major, 2);
     assert_eq!(asset.schema.minor, 0);
 
+    // Line and column in the file, with the frontmatter counted
+    let lines = LineIndex::new(raw_md);
     for diag in &diagnostics {
-        eprintln!("[{:?}] {}: {} ({:?})", diag.severity, diag.code, diag.message, diag.range);
+        let place = diag.range.map(|[start, _]| lines.position(start).to_string());
+        eprintln!("{}: {}: {}", place.unwrap_or_default(), diag.code, diag.message);
     }
 
     // 2. Zero-copy slice of the Markdown body (BOM and frontmatter removed)
@@ -91,9 +95,7 @@ assert_eq!(ast[0]["t"], "paragraph");
 
 ### 2.3 Error Handling (`CompileError`)
 
-`CompileError` has two variants:
-1. `CompileError::InvalidFrontmatter(String)` — malformed YAML frontmatter (checked before body parsing runs).
-2. `CompileError::Plugin(PluginError)` — a registered `CorePlugin` returned an error or produced an invalid AST.
+The only error is `CompileError::InvalidFrontmatter(String)`: malformed YAML frontmatter (checked before body parsing runs). The message names the line in the file and the reason, such as `line 3: unexpected indentation`. Every other problem is a diagnostic (§3).
 
 ```rust
 use markplus_core::{CompileError, parse_document};
@@ -101,7 +103,6 @@ use markplus_core::{CompileError, parse_document};
 match parse_document(raw_md) {
     Ok(asset) => println!("Parsed {} top-level blocks", asset.ast.len()),
     Err(CompileError::InvalidFrontmatter(msg)) => eprintln!("Frontmatter YAML error: {msg}"),
-    Err(CompileError::Plugin(err)) => eprintln!("Plugin `{}` failed: {}", err.plugin, err.message),
 }
 ```
 
@@ -148,7 +149,6 @@ for d in &out.diagnostics {
 | `canonical.plugin_fence` | (`Canonical` mode) ```` ```mermaid ```` / ```` ```wavedrom ```` fence used instead of `:::mermaid` / `:::wavedrom` |
 | `canonical.raw_html` | (`Canonical` mode) `html_block` or inline `raw_html` used |
 | `normalize.html_kept` | (`normalize_asset`) Raw HTML had no lossless MarkPlus equivalent (e.g. `<script>`, complex attributes) and was preserved |
-| `<plugin>.<code>` | Reported by a Stage 2 `CorePlugin` via `CorePluginContext::warn` / `report` |
 
 ---
 
@@ -175,42 +175,22 @@ let (canonical_md, diagnostics) = convert_document("> [!TIP]\n> Press <kbd>Ctrl<
 
 ---
 
-## 5. Post-Parse Plugin Pipeline (`CorePlugin`)
+## 5. Changing the AST After Parsing
 
-Stage 1 parsing is strictly plugin-independent. Stage 2 enrichment runs deterministic, in-memory `CorePlugin` transforms over `SiteAsset`:
+Core has no plugins: the same source always gives the same AST. Plugins that change the AST before it is rendered, such as `:::include`, are in the [`markplus`](https://crates.io/crates/markplus) crate ([guide](https://github.com/PurnenduK90/markplus-oss/blob/main/docs/creating-a-plugin.md)).
 
-- Plugins can populate top-level `asset.plugin_data` (via `ensure_plugin_data`) and per-node `data` objects on `fenced`, `directive`, and `widget` nodes (via `ensure_node_data`).
-- Execution is **atomic**: if any plugin errors or produces an AST that fails `validate_plugin_output`, `asset` and `DiagnosticSink` roll back untouched.
+If your own program changes the AST, put extra data in `asset.plugin_data`, or in a `data` object on `fenced`, `directive` and `widget` nodes. Then check the result:
 
 ```rust
-use markplus_core::{
-    CompileOptions, CorePlugin, CorePluginContext, CorePluginRegistry, ParseMode, PluginError,
-    ensure_plugin_data, parse_document_with_plugins_and_diagnostics,
-};
-use markplus_core::json::SiteAsset;
+use markplus_core::{parse_document, validate_ast};
 use serde_json::json;
 
-struct WordCountPlugin;
+let mut asset = parse_document(":::note\nHi.\n:::\n")?;
+asset.ast[0]["data"] = json!({ "seen": true });
+assert_eq!(validate_ast(&asset), Ok(()));
 
-impl CorePlugin for WordCountPlugin {
-    fn name(&self) -> &'static str {
-        "wordcount"
-    }
-
-    fn transform(&self, asset: &mut SiteAsset, _ctx: &CorePluginContext<'_>) -> Result<(), PluginError> {
-        ensure_plugin_data(asset).insert("blocks".into(), json!(asset.ast.len()));
-        Ok(())
-    }
-}
-
-let registry = CorePluginRegistry::new().with(WordCountPlugin);
-let options = CompileOptions::new()
-    .with_parse_mode(ParseMode::Canonical)
-    .with_source_path("docs/intro.md")
-    .with_root_dir("docs");
-
-let out = parse_document_with_plugins_and_diagnostics("# Title\n\nBody.\n", &registry, &options)?;
-assert_eq!(out.asset.plugin_data.unwrap()["blocks"], 2);
+asset.ast[0]["t"] = json!("unknown");
+assert!(validate_ast(&asset).is_err());
 ```
 
 ---

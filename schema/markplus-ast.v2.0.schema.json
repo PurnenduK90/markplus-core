@@ -31,7 +31,7 @@
     },
 
     "PluginDataMap": {
-      "description": "Generic JSON object slot for post-parse CorePlugin enrichment without altering the core AST schema.",
+      "description": "Generic JSON object slot for post-parse enrichment without altering the core AST schema.",
       "type": "object",
       "additionalProperties": true
     },
@@ -737,7 +737,7 @@
       "description": "Ordered list of top-level block nodes representing the document body."
     },
     "plugin_data": {
-      "description": "Optional document-level post-parse CorePlugin enrichment map (e.g. TOC, asset manifests).",
+      "description": "Optional document-level post-parse enrichment map (e.g. TOC, asset manifests).",
       "oneOf": [
         { "$ref": "#/$defs/PluginDataMap" },
         { "type": "null" }

@@ -7,11 +7,11 @@
 ## 1. Core Parsing Invariants
 
 1. **Deterministic & Plugin-Independent:** Given the same source text and `ParseMode`, `markplus-core` produces the **exact same AST** on every machine, regardless of which plugins or themes are installed.
-2. **Two-Stage Execution:**
-   - **Stage 1 — Core Parse (Pure):** Source text → `SiteAsset` (`schema`, `meta`, `ast`). Never loads external files or runs plugin logic.
-   - **Stage 2 — Core Plugin Transform (Optional Post-Parse):** Registered `CorePlugin`s inspect/enrich `SiteAsset` (e.g., `:::include` splicing, `mermaid` SVG generation into `node.data.svg`, `toc` into `asset.plugin_data.toc`).
+2. **Parsing Comes First and Alone:**
+   - **Parse (`markplus-core`):** Source text → `SiteAsset` (`schema`, `meta`, `ast`). Never loads external files or runs plugin logic.
+   - **Expand (`markplus`, optional):** `ExpandPlugin`s inspect or change the `SiteAsset` afterwards (e.g., `:::include` splicing, `mermaid` SVG generation into `node.data.svg`, `toc` into `asset.plugin_data.toc`).
 3. **Document-Relative Byte Ranges:** Every parsed AST node carries `range: [start_byte, end_byte]` as UTF-8 byte offsets into the frontmatter-stripped document body—including nodes nested inside directives, blockquotes, and lists.
-4. **Canonical vs Compat Parsing (`ParseMode`):** both modes parse the same syntax and return the **same AST**; they differ only in diagnostics. Select the mode with `parse_document_with_mode`, `parse_body_with_mode`, or `CompileOptions::with_parse_mode` (used by `parse_document_with*`); every other entry point uses `Compat`.
+4. **Canonical vs Compat Parsing (`ParseMode`):** both modes parse the same syntax and return the **same AST**; they differ only in diagnostics. Select the mode with `parse_document_with_mode` or `parse_body_with_mode`; every other entry point uses `Compat`.
    - `ParseMode::Compat` (default): full CommonMark/GFM plus MarkPlus, including the legacy forms `[[wikilink]]`, GFM alerts (`> [!NOTE]`), indented code, and raw HTML.
    - `ParseMode::Canonical`: additionally emits one warning per legacy construct — `canonical.wikilink`, `canonical.alert`, `canonical.indented_code`, `canonical.raw_html` (HTML blocks and inline HTML) — so a document can be checked before or after `mpc convert` (§6).
 5. **Resource Limits (linear time, bounded depth):** Parsing is linear in input size (`tests/pathological.rs` times 60 commonmark.js-style and MarkPlus patterns), the parser never recurses on input structure, and the AST stays shallow enough to drop, serialize, and read back with `serde_json` (whose reader stops at 128 levels):
@@ -36,7 +36,7 @@
   "schema": { "major": 2, "minor": 0 },
   "meta": { "title": "Spec", "tags": ["docs"] },
   "ast": [ /* BlockNode[] */ ],
-  "plugin_data": { /* optional, populated post-parse by CorePlugins */ }
+  "plugin_data": { /* optional, added after parsing */ }
 }
 ```
 
@@ -124,7 +124,7 @@ Inside `{ ... }`, tokens are separated by whitespace or commas (respecting `'...
     "classes": ["linenos"],
     "attrs": { "highlight": ["1", "3"] },
     "raw": "fn main() {}",
-    "data": { /* optional CorePlugin enrichment */ }
+    "data": { /* optional, added after parsing */ }
   }
   ```
 
@@ -146,7 +146,7 @@ Inside `{ ... }`, tokens are separated by whitespace or commas (respecting `'...
     "children": [
       { "t": "paragraph", "children": [{ "t": "text", "text": "Stay below 5V." }] }
     ],
-    "data": { /* optional CorePlugin enrichment */ }
+    "data": { /* optional, added after parsing */ }
   }
   ```
 
