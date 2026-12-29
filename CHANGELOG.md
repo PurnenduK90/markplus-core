@@ -11,6 +11,10 @@ Core only parses and converts now. The plugin interface moved to the [`markplus`
 
 ### Added
 - `validate_ast` checks an AST that was changed after parsing: only known node types, and `data` only where the schema allows it. `structure::DATA_NODE_TYPES` lists the nodes that may have `data`.
+- `LineIndex` turns a `range` into a `Position`, the line and column in the file, with the frontmatter counted.
+
+### Changed
+- Frontmatter errors name the line and the reason, such as `line 3: unexpected indentation`, instead of `invalid block`.
 
 ### Removed
 - `CorePlugin`, `CorePluginContext`, `CorePluginRegistry`, `CompileOptions`, `PluginError`, `ensure_node_data` and `ensure_plugin_data`. Use `ExpandPlugin`, `ExpandContext`, `ExpandRegistry`, `ExpandOptions`, `ExpandError` and the same two functions from `markplus::expand`.

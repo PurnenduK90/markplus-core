@@ -62,7 +62,7 @@ use json::SiteAsset;
 use serde_json::Value;
 
 pub use canonical::to_canonical_markdown;
-pub use diagnostics::{Diagnostic, DiagnosticSeverity, ParseOutput};
+pub use diagnostics::{Diagnostic, DiagnosticSeverity, LineIndex, ParseOutput, Position};
 pub use json::{parse_json_data_to_ast, validate_asset_json_str, validate_asset_json_value};
 pub use normalize::{NormalizeOptions, NormalizeReport, normalize_asset, normalize_asset_with};
 pub use parser::ParseMode;
@@ -94,7 +94,8 @@ use wasm_bindgen::prelude::*;
 /// Errors that can occur while compiling Markdown into a [`SiteAsset`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileError {
-    /// The document frontmatter could not be parsed as YAML.
+    /// The document frontmatter could not be parsed as YAML. The message names
+    /// the line in the file: `line 3: unexpected indentation`.
     InvalidFrontmatter(String),
 }
 
@@ -132,7 +133,7 @@ pub fn parse_document_with_diagnostics(raw_md: &str) -> Result<ParseOutput, Comp
 /// for each legacy construct (alerts, indented code, raw HTML, wikilinks).
 ///
 /// The leading BOM and YAML frontmatter are split off first; every range
-/// refers to the body after them.
+/// refers to the body after them ([`LineIndex`] gives the line in the file).
 pub fn parse_document_with_mode(
     raw_md: &str,
     mode: ParseMode,

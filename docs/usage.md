@@ -48,7 +48,8 @@ Use `parse_document` or `parse_document_with_diagnostics` when compiling raw `.m
 
 ```rust
 use markplus_core::{
-    CompileError, ParseOutput, parse_document, parse_document_with_diagnostics, strip_frontmatter,
+    CompileError, LineIndex, ParseOutput, parse_document, parse_document_with_diagnostics,
+    strip_frontmatter,
 };
 
 fn compile_markdown(raw_md: &str) -> Result<String, CompileError> {
@@ -58,8 +59,11 @@ fn compile_markdown(raw_md: &str) -> Result<String, CompileError> {
     assert_eq!(asset.schema.major, 2);
     assert_eq!(asset.schema.minor, 0);
 
+    // Line and column in the file, with the frontmatter counted
+    let lines = LineIndex::new(raw_md);
     for diag in &diagnostics {
-        eprintln!("[{:?}] {}: {} ({:?})", diag.severity, diag.code, diag.message, diag.range);
+        let place = diag.range.map(|[start, _]| lines.position(start).to_string());
+        eprintln!("{}: {}: {}", place.unwrap_or_default(), diag.code, diag.message);
     }
 
     // 2. Zero-copy slice of the Markdown body (BOM and frontmatter removed)
@@ -91,7 +95,7 @@ assert_eq!(ast[0]["t"], "paragraph");
 
 ### 2.3 Error Handling (`CompileError`)
 
-The only error is `CompileError::InvalidFrontmatter(String)`: malformed YAML frontmatter (checked before body parsing runs). Every other problem is a diagnostic (§3).
+The only error is `CompileError::InvalidFrontmatter(String)`: malformed YAML frontmatter (checked before body parsing runs). The message names the line in the file and the reason, such as `line 3: unexpected indentation`. Every other problem is a diagnostic (§3).
 
 ```rust
 use markplus_core::{CompileError, parse_document};

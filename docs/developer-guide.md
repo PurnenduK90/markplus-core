@@ -55,7 +55,7 @@ Stage details:
 | `src/parser/entities.rs` | Static sorted lookup table of all 2,125 HTML5 named character references (binary-searched) |
 | `src/parser/punct.rs` | Compact bit-packed Unicode general-category punctuation table (~2.9 KB) for CommonMark flanking rules |
 | `src/depth.rs` | Iterative `MAX_NESTING_DEPTH = 48` tree flattener + iterative drop guard preventing `serde_json::Value` stack overflow |
-| `src/diagnostics.rs` | `Diagnostic`, `DiagnosticSeverity`, and `ParseOutput` types |
+| `src/diagnostics.rs` | `Diagnostic`, `DiagnosticSeverity` and `ParseOutput` types; `LineIndex`, which finds the line and column of a range |
 | `src/structure.rs` | `validate_ast`: the structure rules of the AST, for programs that change it after parsing |
 | `src/normalize.rs` | `normalize_asset` (`Compat` AST → canonical MarkPlus AST) and safe HTML tag/tree converters |
 | `src/canonical.rs` | `to_canonical_markdown` deterministic MarkPlus printer with context-sensitive escaping |
